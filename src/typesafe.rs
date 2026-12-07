@@ -1,7 +1,12 @@
-//! TypeSafe System One client (Jev): native eval with calibrated probabilities.
+//! System One eval: TypeSafe's Jev, and the shared wire code for Microsoft's
+//! decision models on Foundry.
 //!
 //! One `POST {endpoint}/v1/systemone` answers every question in a request;
 //! TypeSafe judges each question independently, so batching is free.
+//! Microsoft-Decision speaks the same request and response format at
+//! `{foundry}/providers/microsoft/v1/systemone` (yes/no, choice and score
+//! questions; no box questions and no opt-in headers), so
+//! [`evaluate_systemone`] serves both, steered by [`Vendor`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -39,6 +44,32 @@ pub const LONG_CONTEXT_HEADER: &str = "TypeSafe-Danger-Zone-Long-Context";
 const MIN_IMAGE_SIDE: u32 = 280;
 const MAX_IMAGE_SIDE: u32 = 1568;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Who serves a System One request: decides the error wording, the opt-in
+/// headers and which questions and options are allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vendor {
+    /// TypeSafe's Jev at `api.typesafe.ai`.
+    TypeSafe,
+    /// Microsoft-Decision on a Microsoft Foundry resource.
+    Microsoft,
+}
+
+impl Vendor {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TypeSafe => "TypeSafe",
+            Self::Microsoft => "Microsoft Foundry",
+        }
+    }
+
+    fn request_id_header(self) -> &'static str {
+        match self {
+            Self::TypeSafe => "x-typesafe-request-id",
+            Self::Microsoft => "apim-request-id",
+        }
+    }
+}
 
 /// Client for TypeSafe's System One API.
 pub struct TypeSafeClient {
@@ -152,6 +183,70 @@ pub(crate) fn request_body(
     body
 }
 
+/// Check a request against what the vendor accepts before sending, so
+/// mistakes get an actionable message instead of a bare HTTP 4xx.
+pub(crate) fn validate_request(
+    vendor: Vendor,
+    state: &Value,
+    questions: &Questions,
+    options: &EvalOptions,
+) -> Result<()> {
+    validate_questions(questions)?;
+    match vendor {
+        Vendor::TypeSafe => validate_images(state, questions, &options.images),
+        Vendor::Microsoft => {
+            if let Some((id, _)) = questions
+                .iter()
+                .find(|(_, q)| matches!(q, Question::Box { .. }))
+            {
+                return Err(ClientError::Unsupported(format!(
+                    "box question '{id}': Microsoft-Decision answers yes/no, choice and score \
+                     questions only; ask a TypeSafe (Jev) node for boxes"
+                ))
+                .into());
+            }
+            if options.long_context == Some(true) {
+                return Err(ClientError::Unsupported(
+                    "long context is a TypeSafe (Jev) switch; Microsoft-Decision has no such \
+                     option, so leave it off for this node"
+                        .to_string(),
+                )
+                .into());
+            }
+            validate_image_references(state, questions, &options.images)
+        }
+    }
+}
+
+/// Every image needs its own reference, written somewhere in the request.
+fn validate_image_references(
+    state: &Value,
+    questions: &Questions,
+    images: &[EvalImage],
+) -> Result<()> {
+    // References are matched as plain text anywhere in the request's strings.
+    let text = format!(
+        "{}{}",
+        serde_json::to_string(state).unwrap_or_default(),
+        serde_json::to_string(&questions.values().map(question_wire).collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for image in images {
+        let reference = image.reference();
+        if !seen.insert(reference) {
+            bail!("two images share the reference '{reference}'; give every image its own");
+        }
+        if !text.contains(reference) {
+            bail!(
+                "image '{reference}' is not used: write its reference in the state, or in a \
+                 question's instructions or criteria (unreferenced images are rejected)"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Check images against TypeSafe's rules before sending, so mistakes get an
 /// actionable message instead of a bare HTTP 400.
 pub(crate) fn validate_images(
@@ -171,25 +266,9 @@ pub(crate) fn validate_images(
         }
         return Ok(());
     }
-    // References are matched as plain text anywhere in the request's strings.
-    let text = format!(
-        "{}{}",
-        serde_json::to_string(state).unwrap_or_default(),
-        serde_json::to_string(&questions.values().map(question_wire).collect::<Vec<_>>())
-            .unwrap_or_default()
-    );
-    let mut seen = std::collections::BTreeSet::new();
+    validate_image_references(state, questions, images)?;
     for image in images {
         let reference = image.reference();
-        if !seen.insert(reference) {
-            bail!("two images share the reference '{reference}'; give every image its own");
-        }
-        if !text.contains(reference) {
-            bail!(
-                "image '{reference}' is not used: write its reference in the state, or in a \
-                 question's instructions or criteria (TypeSafe rejects unreferenced images)"
-            );
-        }
         if image.data().len() > MAX_IMAGE_BYTES {
             bail!(
                 "image '{reference}' is {:.1} MiB; TypeSafe accepts at most 16 MiB per image, \
@@ -251,13 +330,13 @@ enum WireAnswer {
 
 pub(crate) fn parse_response(body: &str, questions: &Questions) -> Result<EvalResponse> {
     let wire: WireResponse = serde_json::from_str(body)
-        .with_context(|| format!("TypeSafe returned an unexpected response: {body}"))?;
+        .with_context(|| format!("the decision model returned an unexpected response: {body}"))?;
     let mut answers = BTreeMap::new();
     for (id, question) in questions {
         let raw = wire
             .answers
             .get(id)
-            .ok_or_else(|| anyhow!("TypeSafe returned no answer for question '{id}'"))?;
+            .ok_or_else(|| anyhow!("the decision model returned no answer for question '{id}'"))?;
         let answer = match (question, raw) {
             (Question::YesNo { .. }, WireAnswer::Noul { noul }) => Answer::YesNo {
                 probability: noul.clamp(0.0, 1.0),
@@ -271,7 +350,9 @@ pub(crate) fn parse_response(body: &str, questions: &Questions) -> Result<EvalRe
                 },
             ) => {
                 if probabilities.is_empty() {
-                    bail!("TypeSafe returned no probabilities for choice question '{id}'");
+                    bail!(
+                        "the decision model returned no probabilities for choice question '{id}'"
+                    );
                 }
                 match choice_answer(probabilities.clone()) {
                     Answer::Choice {
@@ -316,7 +397,7 @@ pub(crate) fn parse_response(body: &str, questions: &Questions) -> Result<EvalRe
                 confidence: *confidence,
             },
             _ => bail!(
-                "TypeSafe answered question '{id}' with a different type than asked ({})",
+                "the decision model answered question '{id}' with a different type than asked ({})",
                 question.kind()
             ),
         };
@@ -344,6 +425,7 @@ fn question_from_loc(item: &Value) -> Option<String> {
 
 /// An actionable message for a non-success response.
 pub(crate) fn format_error(
+    vendor: Vendor,
     status: u16,
     request_id: Option<&str>,
     body: &str,
@@ -351,38 +433,64 @@ pub(crate) fn format_error(
     model: &str,
 ) -> String {
     let node = node_id.unwrap_or("<node>");
-    let detail = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("detail").cloned());
-    let base = match (status, &detail) {
-        (401, _) => format!(
+    let who = vendor.name();
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let detail = parsed.as_ref().and_then(|v| v.get("detail").cloned());
+    // Azure's own envelope: {"error": {"code": ..., "message": ...}}.
+    let azure_message = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message"))
+        .and_then(Value::as_str);
+    let base = match (vendor, status, &detail) {
+        (Vendor::TypeSafe, 401, _) => format!(
             "TypeSafe rejected the API key for node '{node}'. Check TYPESAFE_API_KEY or \
              run 'ailloy ai config set-key {node}'."
         ),
-        (429, _) | (529, _) => {
+        (Vendor::Microsoft, 401 | 403, _) => format!(
+            "Microsoft Foundry refused the credentials for node '{node}' (HTTP {status}). \
+             Run 'az login', or check the node's API key and that your identity may use \
+             deployment '{model}'."
+        ),
+        (Vendor::Microsoft, 404, _) => format!(
+            "Microsoft Foundry has no decision deployment '{model}' at node '{node}'s \
+             endpoint (HTTP 404{}). The node's model is the deployment name, such as \
+             'Decision-1.1'.",
+            azure_message.map(|m| format!(": {m}")).unwrap_or_default()
+        ),
+        (Vendor::Microsoft, _, _)
+            if azure_message.is_some_and(|m| m.starts_with("Unknown model")) =>
+        {
+            format!(
+                "Foundry deployment '{model}' is not a Microsoft decision model, so it can't \
+                 answer eval (HTTP {status}: {}). Point the eval node at a Microsoft-Decision \
+                 deployment, such as 'Decision-1.1'.",
+                azure_message.unwrap_or_default()
+            )
+        }
+        (_, 429 | 529, _) => {
             let msg = match &detail {
                 Some(Value::Object(obj)) => obj.get("message").and_then(Value::as_str),
                 Some(Value::String(s)) => Some(s.as_str()),
-                _ => None,
+                _ => azure_message,
             };
             let extra = msg.map(|m| format!(": {m}")).unwrap_or_default();
             format!(
-                "TypeSafe is rate limiting or overloaded (HTTP {status}{extra}) and retries \
+                "{who} is rate limiting or overloaded (HTTP {status}{extra}) and retries \
                  did not help; wait a moment and try again."
             )
         }
-        (_, Some(Value::Object(obj))) => {
+        (_, _, Some(Value::Object(obj))) => {
             let message = obj.get("message").and_then(Value::as_str).unwrap_or("");
-            if message.starts_with("Unknown model") {
+            if vendor == Vendor::TypeSafe && message.starts_with("Unknown model") {
                 format!(
                     "TypeSafe does not know model '{model}' ({message}). Set the node's model \
                      to 'jev-latest' or a versioned id such as 'jev-1.13.0'."
                 )
             } else {
-                format!("TypeSafe error (HTTP {status}): {message}")
+                format!("{who} error (HTTP {status}): {message}")
             }
         }
-        (_, Some(Value::Array(items))) => {
+        (_, _, Some(Value::Array(items))) => {
             let parts: Vec<String> = items
                 .iter()
                 .map(|item| {
@@ -394,15 +502,18 @@ pub(crate) fn format_error(
                 })
                 .collect();
             format!(
-                "TypeSafe rejected the request (HTTP {status}): {}. Fix the question \
+                "{who} rejected the request (HTTP {status}): {}. Fix the question \
                  definition and retry.",
                 parts.join("; ")
             )
         }
-        (_, Some(Value::String(s))) => {
-            format!("TypeSafe rejected the request (HTTP {status}): {s}")
+        (_, _, Some(Value::String(s))) => {
+            format!("{who} rejected the request (HTTP {status}): {s}")
         }
-        _ => format!("TypeSafe error (HTTP {status}): {}", body.trim()),
+        _ => match azure_message {
+            Some(m) => format!("{who} error (HTTP {status}): {m}"),
+            None => format!("{who} error (HTTP {status}): {}", body.trim()),
+        },
     };
     match request_id {
         Some(id) => format!("{base} (request id {id})"),
@@ -474,6 +585,85 @@ where
     }
 }
 
+/// One System One request: where it goes, how it authenticates, and who serves it.
+pub(crate) struct SystemOneCall<'a> {
+    pub client: &'a reqwest::Client,
+    pub vendor: Vendor,
+    pub url: String,
+    /// Header name and value, e.g. `("Authorization", "Bearer ...")` or `("api-key", ...)`.
+    pub auth: (&'static str, String),
+    /// Sent as `model`: a TypeSafe model id, or a Foundry deployment name.
+    pub model: &'a str,
+    pub node_id: Option<&'a str>,
+}
+
+/// Validate, send (retrying on 429/529) and parse one System One request.
+pub(crate) async fn evaluate_systemone(
+    call: &SystemOneCall<'_>,
+    state: &Value,
+    questions: &Questions,
+    options: &EvalOptions,
+) -> Result<EvalResponse> {
+    validate_request(call.vendor, state, questions, options)?;
+    let url = call.url.as_str();
+    let who = call.vendor.name();
+    let body = request_body(call.model, state, questions, &options.images);
+    let headers = match call.vendor {
+        Vendor::TypeSafe => request_headers(questions, options),
+        Vendor::Microsoft => Vec::new(),
+    };
+    let (auth_name, auth_value) = (call.auth.0, call.auth.1.as_str());
+    let request_id_header = call.vendor.request_id_header();
+    let raw = with_retries(MAX_ATTEMPTS, Duration::ZERO, || {
+        let mut request = call
+            .client
+            .post(url)
+            .header(auth_name, auth_value)
+            .json(&body);
+        for (name, value) in &headers {
+            request = request.header(*name, *value);
+        }
+        async move {
+            let response = request.send().await.with_context(|| {
+                format!(
+                    "could not reach {who} at {url}; check your network and the node's endpoint"
+                )
+            })?;
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            let status = response.status().as_u16();
+            let request_id = header(request_id_header);
+            let retry_after = header("retry-after");
+            let body = response.text().await.unwrap_or_default();
+            Ok(RawResponse {
+                status,
+                request_id,
+                retry_after,
+                body,
+            })
+        }
+    })
+    .await?;
+    if !(200..300).contains(&raw.status) {
+        let message = format_error(
+            call.vendor,
+            raw.status,
+            raw.request_id.as_deref(),
+            &raw.body,
+            call.node_id,
+            call.model,
+        );
+        // Classified from the raw body, so out-of-credit wording is seen.
+        return Err(crate::error::api_error(raw.status, &raw.body, message));
+    }
+    parse_response(&raw.body, questions)
+}
+
 #[async_trait]
 impl Provider for TypeSafeClient {
     fn name(&self) -> &str {
@@ -504,59 +694,20 @@ impl Provider for TypeSafeClient {
         questions: &Questions,
         options: &EvalOptions,
     ) -> Result<EvalResponse> {
-        validate_questions(questions)?;
-        validate_images(state, questions, &options.images)?;
-        let url = format!("{}/v1/systemone", self.endpoint);
-        let url = url.as_str();
-        let body = request_body(&self.model, state, questions, &options.images);
-        let headers = request_headers(questions, options);
-        let raw = with_retries(MAX_ATTEMPTS, Duration::ZERO, || {
-            let mut request = self
-                .client
-                .post(url)
-                .bearer_auth(&self.api_key)
-                .json(&body);
-            for (name, value) in &headers {
-                request = request.header(*name, *value);
-            }
-            async move {
-                let response = request.send().await.with_context(|| {
-                    format!("could not reach TypeSafe at {url}; check your network and the node's endpoint")
-                })?;
-                let header = |name: &str| {
-                    response
-                        .headers()
-                        .get(name)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string)
-                };
-                let status = response.status().as_u16();
-                let request_id = header("x-typesafe-request-id");
-                let retry_after = header("retry-after");
-                let body = response.text().await.unwrap_or_default();
-                Ok(RawResponse {
-                    status,
-                    request_id,
-                    retry_after,
-                    body,
-                })
-            }
-        })
-        .await?;
-        if !(200..300).contains(&raw.status) {
-            return Err(ClientError::Api {
-                status: raw.status,
-                message: format_error(
-                    raw.status,
-                    raw.request_id.as_deref(),
-                    &raw.body,
-                    self.node_id.as_deref(),
-                    &self.model,
-                ),
-            }
-            .into());
-        }
-        parse_response(&raw.body, questions)
+        evaluate_systemone(
+            &SystemOneCall {
+                client: &self.client,
+                vendor: Vendor::TypeSafe,
+                url: format!("{}/v1/systemone", self.endpoint),
+                auth: ("Authorization", format!("Bearer {}", self.api_key)),
+                model: &self.model,
+                node_id: self.node_id.as_deref(),
+            },
+            state,
+            questions,
+            options,
+        )
+        .await
     }
 }
 
@@ -676,6 +827,7 @@ mod tests {
     fn formats_auth_error() {
         let body = r#"{"detail":{"error_type":"authentication_error","message":"Cannot authenticate with the server. Please check your API key and try again."}}"#;
         let msg = format_error(
+            Vendor::TypeSafe,
             401,
             Some("req_1"),
             body,
@@ -693,7 +845,7 @@ mod tests {
     #[test]
     fn formats_unknown_model() {
         let body = r#"{"detail":{"error_type":"api_usage_error","message":"Unknown model: no-such-model"}}"#;
-        let msg = format_error(400, None, body, None, "no-such-model");
+        let msg = format_error(Vendor::TypeSafe, 400, None, body, None, "no-such-model");
         assert!(
             msg.contains("no-such-model") && msg.contains("jev-latest"),
             "{msg}"
@@ -703,7 +855,7 @@ mod tests {
     #[test]
     fn formats_validation_list_with_question_id() {
         let body = r#"{"detail":[{"type":"missing","loc":["body","questions","q","choice","criteria"],"msg":"Field required"}]}"#;
-        let msg = format_error(422, None, body, None, "jev-latest");
+        let msg = format_error(Vendor::TypeSafe, 422, None, body, None, "jev-latest");
         assert!(
             msg.contains("'q'") && msg.contains("Field required"),
             "{msg}"
@@ -713,19 +865,20 @@ mod tests {
     #[test]
     fn formats_plain_string_detail() {
         let body = r#"{"detail":"Too many score levels. Must have at most 10 levels."}"#;
-        let msg = format_error(400, None, body, None, "jev-latest");
+        let msg = format_error(Vendor::TypeSafe, 400, None, body, None, "jev-latest");
         assert!(msg.contains("Too many score levels"), "{msg}");
     }
 
     #[test]
     fn rate_limit_guidance_includes_detail_message() {
         let body = r#"{"detail":{"error_type":"rate_limit_error","message":"Too many requests"}}"#;
-        let msg = format_error(429, None, body, None, "jev-latest");
+        let msg = format_error(Vendor::TypeSafe, 429, None, body, None, "jev-latest");
         assert!(
             msg.contains("rate limiting") && msg.contains("Too many requests"),
             "{msg}"
         );
         let msg = format_error(
+            Vendor::TypeSafe,
             529,
             None,
             r#"{"detail":"Overloaded now"}"#,
@@ -736,7 +889,7 @@ mod tests {
             msg.contains("rate limiting") && msg.contains("Overloaded now"),
             "{msg}"
         );
-        let msg = format_error(429, None, "nope", None, "jev-latest");
+        let msg = format_error(Vendor::TypeSafe, 429, None, "nope", None, "jev-latest");
         assert!(msg.contains("HTTP 429)"), "{msg}");
     }
 
@@ -780,8 +933,80 @@ mod tests {
 
     #[test]
     fn formats_non_json_body() {
-        let msg = format_error(502, None, "<html>bad gateway</html>", None, "jev-latest");
+        let msg = format_error(
+            Vendor::TypeSafe,
+            502,
+            None,
+            "<html>bad gateway</html>",
+            None,
+            "jev-latest",
+        );
         assert!(msg.contains("502") && msg.contains("bad gateway"), "{msg}");
+    }
+
+    #[test]
+    fn microsoft_rejects_box_and_long_context_before_sending() {
+        let err = validate_request(
+            Vendor::Microsoft,
+            &json!("s"),
+            &box_questions(),
+            &EvalOptions::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Microsoft-Decision") && err.contains("mug"),
+            "{err}"
+        );
+        let err = validate_request(
+            Vendor::Microsoft,
+            &json!("s"),
+            &questions(),
+            &EvalOptions::new().long_context(true),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("long context"), "{err}");
+        validate_request(
+            Vendor::Microsoft,
+            &json!("s"),
+            &questions(),
+            &EvalOptions::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn microsoft_errors_name_the_deployment_and_azure_login() {
+        let body = r#"{"error":{"code":"DeploymentNotFound","message":"The API deployment nope does not exist."}}"#;
+        let msg = format_error(
+            Vendor::Microsoft,
+            404,
+            Some("r1"),
+            body,
+            Some("microsoft-foundry/nope"),
+            "nope",
+        );
+        assert!(msg.contains("no decision deployment 'nope'"), "{msg}");
+        assert!(
+            msg.contains("does not exist") && msg.contains("(request id r1)"),
+            "{msg}"
+        );
+        let msg = format_error(Vendor::Microsoft, 401, None, "", Some("n"), "Decision-1.1");
+        assert!(
+            msg.contains("az login") && !msg.contains("TYPESAFE"),
+            "{msg}"
+        );
+        let body = r#"{"detail":[{"loc":["body","questions","where"],"msg":"bad tag"}]}"#;
+        let msg = format_error(Vendor::Microsoft, 422, None, body, None, "Decision-1.1");
+        assert!(
+            msg.starts_with("Microsoft Foundry rejected the request"),
+            "{msg}"
+        );
+        assert!(msg.contains("question 'where': bad tag"), "{msg}");
+        let body = r#"{"error":{"code":"unknown_model","message":"Unknown model: gpt-6.2-sol"}}"#;
+        let msg = format_error(Vendor::Microsoft, 400, None, body, None, "gpt-6.2-sol");
+        assert!(msg.contains("not a Microsoft decision model"), "{msg}");
     }
 
     #[test]

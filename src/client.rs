@@ -2,18 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use crate::config::{AiNode, Auth, Config, ProviderKind};
-use crate::error::ClientError;
+use crate::error::{ClientError, ErrorKind, error_kind};
 use crate::eval::{Answer, EvalOptions, EvalResponse, Question, Questions};
 use crate::types::{
     Background, ChatOptions, ChatResponse, ChatStream, EmbedOptions, EmbedResponse, ImageFormat,
     ImageOptions, ImageResponse, Message, Task, VideoJob, VideoJobStatus, VideoOptions,
     VideoProgress, VideoResponse,
 };
+use futures_util::future::BoxFuture;
 
 /// Unified provider trait. Override methods for the capabilities you support.
 /// Methods you don't override return `ClientError::Unsupported`.
@@ -76,35 +79,34 @@ pub trait Provider: Send + Sync {
 
     /// Answer typed questions about a state.
     ///
-    /// Default implementation emulates evaluation over [`Provider::chat`]
-    /// with one structured-output call per question (self-reported
-    /// probabilities). Judgment providers such as TypeSafe override it.
+    /// Only decision models answer eval: TypeSafe's Jev and Microsoft's
+    /// decision deployments on Foundry override this. Everyone else returns
+    /// [`ClientError::Unsupported`].
     async fn evaluate(
         &self,
         state: &serde_json::Value,
         questions: &Questions,
     ) -> Result<EvalResponse> {
-        crate::eval_chat::evaluate_via_chat(self, state, questions, &[]).await
+        self.evaluate_with(state, questions, &EvalOptions::default())
+            .await
     }
 
     /// Answer typed questions with images and other [`EvalOptions`].
     ///
-    /// Default implementation: without images it calls
-    /// [`Provider::evaluate`] (so providers that override only that keep
-    /// working); with images it emulates over chat, attaching the images to
-    /// every call. Long context is ignored by chat emulation. TypeSafe
-    /// overrides this to send images and switches natively.
+    /// Default implementation: unsupported (see [`Provider::evaluate`]).
     async fn evaluate_with(
         &self,
-        state: &serde_json::Value,
-        questions: &Questions,
-        options: &EvalOptions,
+        _state: &serde_json::Value,
+        _questions: &Questions,
+        _options: &EvalOptions,
     ) -> Result<EvalResponse> {
-        if options.images.is_empty() {
-            self.evaluate(state, questions).await
-        } else {
-            crate::eval_chat::evaluate_via_chat(self, state, questions, &options.images).await
-        }
+        Err(ClientError::Unsupported(format!(
+            "eval on a {} node: eval needs a decision model, such as TypeSafe's Jev \
+             (provider typesafe) or Microsoft-Decision deployed on Microsoft Foundry; \
+             add one with `ailloy ai config`",
+            self.name()
+        ))
+        .into())
     }
 
     /// Create an asynchronous video generation job.
@@ -380,6 +382,25 @@ pub fn merge_embed_defaults(opts: &mut EmbedOptions, defaults: &BTreeMap<String,
     }
 }
 
+/// Stand-in for a node whose provider could not be built; never called,
+/// since [`Client::failover`] reports its build error instead.
+struct Unbuildable;
+
+#[async_trait]
+impl Provider for Unbuildable {
+    fn name(&self) -> &str {
+        "unbuildable"
+    }
+
+    async fn chat(
+        &self,
+        _messages: &[Message],
+        _options: Option<&ChatOptions>,
+    ) -> Result<ChatResponse> {
+        Err(ClientError::NotConfigured("node could not be built".into()).into())
+    }
+}
+
 /// A high-level client that wraps a [`Provider`] for convenient AI interactions.
 pub struct Client {
     provider: Box<dyn Provider>,
@@ -388,21 +409,278 @@ pub struct Client {
     /// node. `None` for clients built from a raw provider or direct
     /// constructors.
     node_defaults: Option<BTreeMap<String, String>>,
+    /// The config node behind this client, when built from config.
+    node: Option<(String, AiNode)>,
+    /// Why this node's provider could not be built (only kept when there are
+    /// fallbacks to try instead; otherwise building fails outright).
+    unbuildable: Option<String>,
+    /// Nodes tried in order when this one fails in a way another node may
+    /// not (see [`Client::for_capability`]).
+    fallbacks: Vec<Client>,
+    /// Set once this node is out of credits or refuses the credentials, so
+    /// later calls go straight to the fallbacks.
+    benched: AtomicBool,
+    /// Which candidate answered the last request: 0 is this node, 1.. the
+    /// fallbacks in order.
+    served: AtomicUsize,
+    on_failover: Option<FailoverHook>,
+}
+
+/// Called after a request succeeded on a fallback node; see
+/// [`Client::on_failover`].
+pub type FailoverHook = Arc<dyn Fn(&FailoverNotice) + Send + Sync>;
+
+/// What happened when a request moved to a fallback node.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FailoverNotice {
+    /// The nodes that failed first, in the order they were tried.
+    pub failed: Vec<FailedNode>,
+    /// The node that answered.
+    pub served_by: String,
+}
+
+/// A node that failed during failover, and why.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FailedNode {
+    pub node: String,
+    pub kind: ErrorKind,
+    /// The error message, as the node's error displays it.
+    pub message: String,
+}
+
+impl std::fmt::Display for FailoverNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let failed: Vec<String> = self
+            .failed
+            .iter()
+            .map(|n| format!("{} ({})", n.node, describe_kind(n.kind)))
+            .collect();
+        write!(f, "{} failed; used {}", failed.join(", "), self.served_by)
+    }
+}
+
+fn describe_kind(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::QuotaExhausted => "out of credits",
+        ErrorKind::Auth => "credentials refused",
+        ErrorKind::RateLimited => "rate limited",
+        ErrorKind::Unavailable => "unavailable",
+        ErrorKind::Network => "unreachable",
+        ErrorKind::InvalidRequest => "can't serve this request",
+        _ => "failed",
+    }
+}
+
+/// Should a failure on one node move the request to the next? Returns the
+/// kind to report, or `None` when another node would fail the same way
+/// (a malformed request) or the error is unknown.
+fn failover_kind(err: &anyhow::Error) -> Option<ErrorKind> {
+    if err.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<ClientError>(),
+            Some(ClientError::Unsupported(_))
+        )
+    }) {
+        return Some(ErrorKind::InvalidRequest);
+    }
+    match error_kind(err) {
+        kind @ (ErrorKind::QuotaExhausted
+        | ErrorKind::Auth
+        | ErrorKind::RateLimited
+        | ErrorKind::Unavailable
+        | ErrorKind::Network) => Some(kind),
+        _ => None,
+    }
+}
+
+/// Lasting failures: the node stays benched for the rest of this client's life.
+fn is_lasting(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::Auth)
 }
 
 impl Client {
-    /// Create a client from the default config (uses `defaults.chat` node).
-    pub fn from_config() -> Result<Self> {
-        let config = Config::load()?;
-        let (id, node) = config.default_chat_node()?;
-        let provider = create_provider_from_node(id, node)?;
-        Ok(Self {
+    /// One provider, no fallbacks.
+    fn single(
+        provider: Box<dyn Provider>,
+        node_defaults: Option<BTreeMap<String, String>>,
+    ) -> Self {
+        Self {
             provider,
-            node_defaults: node.node_defaults.clone(),
-        })
+            node_defaults,
+            node: None,
+            unbuildable: None,
+            fallbacks: Vec::new(),
+            benched: AtomicBool::new(false),
+            served: AtomicUsize::new(0),
+            on_failover: None,
+        }
     }
 
-    /// Create a client using a specific node by ID or alias.
+    /// A client for one config node.
+    fn for_config_node(id: &str, node: &AiNode) -> Result<Self> {
+        let provider = create_provider_from_node(id, node)?;
+        let mut client = Self::single(provider, node.node_defaults.clone());
+        client.node = Some((id.to_string(), node.clone()));
+        Ok(client)
+    }
+
+    /// A client for the default node of `cap` with its configured fallbacks
+    /// (`fallbacks.<cap>` in the config). Nodes that can't be built (a
+    /// missing key, say) are tried as failed when there is somewhere else to
+    /// go; with no fallbacks the build error is returned as before.
+    fn with_fallbacks(config: &Config, cap: &str, id: &str, node: &AiNode) -> Result<Self> {
+        let fallbacks = config.fallback_nodes_for(cap);
+        if fallbacks.is_empty() {
+            return Self::for_config_node(id, node);
+        }
+        let build = |id: &str, node: &AiNode| match Self::for_config_node(id, node) {
+            Ok(client) => client,
+            Err(e) => {
+                let mut client = Self::single(Box::new(Unbuildable), None);
+                client.node = Some((id.to_string(), node.clone()));
+                client.unbuildable = Some(format!("{e:#}"));
+                client
+            }
+        };
+        let mut client = build(id, node);
+        client.fallbacks = fallbacks.into_iter().map(|(id, n)| build(id, n)).collect();
+        if client.unbuildable.is_some() && client.fallbacks.iter().all(|c| c.unbuildable.is_some())
+        {
+            // Nothing can be built: report the default node's own error.
+            return Self::for_config_node(id, node);
+        }
+        Ok(client)
+    }
+
+    /// Get told when a request is answered by a fallback node. Without a
+    /// hook, failovers are logged with `tracing::warn!`.
+    pub fn on_failover(mut self, hook: impl Fn(&FailoverNotice) + Send + Sync + 'static) -> Self {
+        self.on_failover = Some(Arc::new(hook));
+        self
+    }
+
+    /// The config node that answered the last request (the default node
+    /// until a failover happens). `None` for clients not built from config.
+    pub fn served_node(&self) -> Option<(&str, &AiNode)> {
+        let index = self.served.load(Ordering::Relaxed);
+        let client = if index == 0 {
+            self
+        } else {
+            self.fallbacks.get(index - 1)?
+        };
+        client.node.as_ref().map(|(id, n)| (id.as_str(), n))
+    }
+
+    /// The config node IDs this client may use, in failover order.
+    pub fn node_ids(&self) -> Vec<&str> {
+        std::iter::once(self)
+            .chain(self.fallbacks.iter())
+            .filter_map(|c| c.node.as_ref().map(|(id, _)| id.as_str()))
+            .collect()
+    }
+
+    /// Run `op` on this node, then on each fallback while the failure is one
+    /// another node may not share (see [`failover_kind`]).
+    async fn failover<'a, T>(
+        &'a self,
+        op: impl Fn(&'a Client) -> BoxFuture<'a, Result<T>>,
+    ) -> Result<T> {
+        if self.fallbacks.is_empty() {
+            return op(self).await;
+        }
+        let candidates: Vec<(usize, &Client)> = std::iter::once(self)
+            .chain(self.fallbacks.iter())
+            .enumerate()
+            .collect();
+        let fresh: Vec<(usize, &Client)> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, c)| !c.benched.load(Ordering::Relaxed))
+            .collect();
+        // When every node is benched, try them all again rather than fail blind.
+        let order = if fresh.is_empty() { candidates } else { fresh };
+        let mut failed: Vec<FailedNode> = Vec::new();
+        let mut last: Option<anyhow::Error> = None;
+        for (index, client) in order {
+            let node = client.label();
+            let result = match &client.unbuildable {
+                Some(why) => Err(anyhow::Error::new(ClientError::NotConfigured(why.clone()))),
+                None => op(client).await,
+            };
+            match result {
+                Ok(value) => {
+                    self.served.store(index, Ordering::Relaxed);
+                    if !failed.is_empty() {
+                        let notice = FailoverNotice {
+                            failed,
+                            served_by: node,
+                        };
+                        match &self.on_failover {
+                            Some(hook) => hook(&notice),
+                            None => tracing::warn!("ailloy failover: {notice}"),
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(e) => {
+                    let Some(kind) = failover_kind(&e) else {
+                        if failed.is_empty() {
+                            return Err(e);
+                        }
+                        failed.push(FailedNode {
+                            node,
+                            kind: error_kind(&e),
+                            message: e.to_string(),
+                        });
+                        last = Some(e);
+                        break;
+                    };
+                    if is_lasting(kind) {
+                        client.benched.store(true, Ordering::Relaxed);
+                    }
+                    failed.push(FailedNode {
+                        node,
+                        kind,
+                        message: format!("{e:#}"),
+                    });
+                    last = Some(e);
+                }
+            }
+        }
+        // The last error stays the source (its kind is what callers see), so
+        // the summary names the earlier failures and ends with the last node,
+        // whose own message the error chain prints right after.
+        let last = last.expect("at least one candidate was tried");
+        let (last_node, earlier) = failed.split_last().expect("one failure per try");
+        let summary = if earlier.is_empty() {
+            format!("{} failed", last_node.node)
+        } else {
+            let earlier = earlier
+                .iter()
+                .map(|n| format!("{}: {}", n.node, n.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("every node failed: {earlier}; then {}", last_node.node)
+        };
+        Err(last.context(summary))
+    }
+
+    fn label(&self) -> String {
+        match &self.node {
+            Some((id, _)) => id.clone(),
+            None => self.provider.name().to_string(),
+        }
+    }
+
+    /// Create a client from the default config (uses `defaults.chat` node).
+    pub fn from_config() -> Result<Self> {
+        Self::for_capability("chat")
+    }
+
+    /// Create a client using a specific node by ID or alias. An explicitly
+    /// chosen node never fails over.
     pub fn with_node(id_or_alias: &str) -> Result<Self> {
         let config = Config::load()?;
         let (id, node) = config.get_node(id_or_alias).ok_or_else(|| {
@@ -411,26 +689,27 @@ impl Client {
                 id_or_alias
             ))
         })?;
-        let provider = create_provider_from_node(id, node)?;
-        Ok(Self {
-            provider,
-            node_defaults: node.node_defaults.clone(),
-        })
+        Self::for_config_node(id, node)
     }
 
-    /// Create a client for a specific capability (uses the capability's default node).
+    /// Create a client for a specific capability: its default node, plus
+    /// the capability's fallback nodes (`fallbacks.<cap>`), tried in order
+    /// when a node is out of credits, refuses the credentials, is rate
+    /// limited or unavailable after retries, can't be reached, or can't
+    /// serve the request (a box question on Microsoft-Decision, say).
+    /// Embeddings never fail over.
     pub fn for_capability(cap: &str) -> Result<Self> {
-        let config = Config::load()?;
+        Self::for_capability_in(&Config::load()?, cap)
+    }
+
+    /// [`Client::for_capability`] with a config you already hold.
+    pub fn for_capability_in(config: &Config, cap: &str) -> Result<Self> {
         let (id, node) = if cap == "eval" {
             config.default_eval_node()?
         } else {
             config.default_node_for(cap)?
         };
-        let provider = create_provider_from_node(id, node)?;
-        Ok(Self {
-            provider,
-            node_defaults: node.node_defaults.clone(),
-        })
+        Self::with_fallbacks(config, cap, id, node)
     }
 
     /// Create a client for a specific task type (uses the task's default node).
@@ -441,18 +720,12 @@ impl Client {
     /// Create a client directly from an [`AiNode`] (no config file needed).
     pub fn from_node(node: &AiNode) -> Result<Self> {
         let provider = create_provider_from_node("inline", node)?;
-        Ok(Self {
-            provider,
-            node_defaults: node.node_defaults.clone(),
-        })
+        Ok(Client::single(provider, node.node_defaults.clone()))
     }
 
     /// Create a client wrapping an existing provider.
     pub fn from_provider(provider: Box<dyn Provider>) -> Self {
-        Self {
-            provider,
-            node_defaults: None,
-        }
+        Client::single(provider, None)
     }
 
     /// Create a client builder.
@@ -463,28 +736,19 @@ impl Client {
     /// Create a client for OpenAI programmatically (no config needed).
     pub fn openai(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
         let client = crate::openai::OpenAiClient::new(api_key, model, None);
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// Create a client for Anthropic programmatically (no config needed).
     pub fn anthropic(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
         let client = crate::anthropic::AnthropicClient::new(api_key, model);
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// Create a client for Ollama programmatically (no config needed).
     pub fn ollama(model: impl Into<String>, endpoint: Option<String>) -> Result<Self> {
         let client = crate::ollama::OllamaClient::new(model, endpoint);
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// Create a client for Azure OpenAI programmatically (no config needed).
@@ -503,10 +767,7 @@ impl Client {
             ),
             None => crate::azure::AzureOpenAiClient::new(endpoint, deployment, auth),
         };
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// Create a client for Microsoft Foundry programmatically (no config needed).
@@ -525,10 +786,7 @@ impl Client {
             }
             None => crate::foundry::FoundryClient::new(endpoint, model, auth),
         };
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// Create a client for Google Vertex AI programmatically (no config needed).
@@ -538,10 +796,7 @@ impl Client {
         model: impl Into<String>,
     ) -> Result<Self> {
         let client = crate::vertex::VertexAiClient::new(project, location, model);
-        Ok(Self {
-            provider: Box::new(client),
-            node_defaults: None,
-        })
+        Ok(Client::single(Box::new(client), None))
     }
 
     /// The node's per-node defaults, but only when they would actually change
@@ -554,6 +809,10 @@ impl Client {
 
     /// Send a simple chat request (no options).
     pub async fn chat(&self, messages: &[Message]) -> Result<ChatResponse> {
+        self.failover(|c| Box::pin(c.chat_here(messages))).await
+    }
+
+    async fn chat_here(&self, messages: &[Message]) -> Result<ChatResponse> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = ChatOptions::default();
@@ -570,6 +829,15 @@ impl Client {
         messages: &[Message],
         options: &ChatOptions,
     ) -> Result<ChatResponse> {
+        self.failover(|c| Box::pin(c.chat_with_here(messages, options)))
+            .await
+    }
+
+    async fn chat_with_here(
+        &self,
+        messages: &[Message],
+        options: &ChatOptions,
+    ) -> Result<ChatResponse> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = options.clone();
@@ -582,6 +850,11 @@ impl Client {
 
     /// Send a streaming chat request.
     pub async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream> {
+        self.failover(|c| Box::pin(c.chat_stream_here(messages)))
+            .await
+    }
+
+    async fn chat_stream_here(&self, messages: &[Message]) -> Result<ChatStream> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = ChatOptions::default();
@@ -594,6 +867,11 @@ impl Client {
 
     /// Generate an image from a text prompt.
     pub async fn generate_image(&self, prompt: &str) -> Result<ImageResponse> {
+        self.failover(|c| Box::pin(c.generate_image_here(prompt)))
+            .await
+    }
+
+    async fn generate_image_here(&self, prompt: &str) -> Result<ImageResponse> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = ImageOptions::default();
@@ -623,6 +901,11 @@ impl Client {
 
     /// Generate one or more images from a text prompt.
     pub async fn generate_images(&self, prompt: &str) -> Result<Vec<ImageResponse>> {
+        self.failover(|c| Box::pin(c.generate_images_here(prompt)))
+            .await
+    }
+
+    async fn generate_images_here(&self, prompt: &str) -> Result<Vec<ImageResponse>> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = ImageOptions::default();
@@ -635,6 +918,15 @@ impl Client {
 
     /// Generate one or more images with options.
     pub async fn generate_images_with(
+        &self,
+        prompt: &str,
+        options: &ImageOptions,
+    ) -> Result<Vec<ImageResponse>> {
+        self.failover(|c| Box::pin(c.generate_images_with_here(prompt, options)))
+            .await
+    }
+
+    async fn generate_images_with_here(
         &self,
         prompt: &str,
         options: &ImageOptions,
@@ -696,8 +988,8 @@ impl Client {
 
     /// Evaluate typed questions about `state` (a string or structured JSON).
     ///
-    /// Routes to the node's provider: TypeSafe nodes answer natively in one
-    /// request; chat nodes answer one question per call.
+    /// Routes to the node's provider (a decision model: TypeSafe's Jev or
+    /// Microsoft-Decision on Foundry), failing over like every request.
     pub async fn eval(
         &self,
         state: impl Into<serde_json::Value>,
@@ -718,6 +1010,17 @@ impl Client {
         options: &EvalOptions,
     ) -> Result<EvalResponse> {
         let state = state.into();
+        let state = &state;
+        self.failover(|c| Box::pin(c.eval_with_here(state, questions, options)))
+            .await
+    }
+
+    async fn eval_with_here(
+        &self,
+        state: &serde_json::Value,
+        questions: &Questions,
+        options: &EvalOptions,
+    ) -> Result<EvalResponse> {
         let mut options = options.clone();
         if options.long_context.is_none() {
             options.long_context = self
@@ -727,7 +1030,7 @@ impl Client {
                 .and_then(|v| v.trim().parse::<bool>().ok());
         }
         self.provider
-            .evaluate_with(&state, questions, &options)
+            .evaluate_with(state, questions, &options)
             .await
     }
 
@@ -748,6 +1051,11 @@ impl Client {
 
     /// Generate a video from a text prompt (no options, no progress callback).
     pub async fn generate_video(&self, prompt: &str) -> Result<Vec<VideoResponse>> {
+        self.failover(|c| Box::pin(c.generate_video_here(prompt)))
+            .await
+    }
+
+    async fn generate_video_here(&self, prompt: &str) -> Result<Vec<VideoResponse>> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = VideoOptions::default();
@@ -762,6 +1070,15 @@ impl Client {
 
     /// Generate a video with options.
     pub async fn generate_video_with(
+        &self,
+        prompt: &str,
+        options: &VideoOptions,
+    ) -> Result<Vec<VideoResponse>> {
+        self.failover(|c| Box::pin(c.generate_video_with_here(prompt, options)))
+            .await
+    }
+
+    async fn generate_video_with_here(
         &self,
         prompt: &str,
         options: &VideoOptions,
@@ -792,19 +1109,30 @@ impl Client {
         options: &VideoOptions,
         progress: impl Fn(&VideoJob) + Send + Sync,
     ) -> Result<Vec<VideoResponse>> {
+        let progress: &(dyn Fn(&VideoJob) + Send + Sync) = &progress;
+        self.failover(|c| Box::pin(c.generate_video_with_progress_here(prompt, options, progress)))
+            .await
+    }
+
+    async fn generate_video_with_progress_here(
+        &self,
+        prompt: &str,
+        options: &VideoOptions,
+        progress: &(dyn Fn(&VideoJob) + Send + Sync),
+    ) -> Result<Vec<VideoResponse>> {
         match self.active_defaults() {
             Some(defaults) => {
                 let mut opts = options.clone();
                 merge_video_defaults(&mut opts, defaults);
                 opts.validate()?;
                 self.provider
-                    .generate_video(prompt, Some(&opts), Some(&progress))
+                    .generate_video(prompt, Some(&opts), Some(progress))
                     .await
             }
             None => {
                 options.validate()?;
                 self.provider
-                    .generate_video(prompt, Some(options), Some(&progress))
+                    .generate_video(prompt, Some(options), Some(progress))
                     .await
             }
         }
@@ -1054,10 +1382,7 @@ impl ClientBuilder {
 
         // The builder constructs a provider directly from raw parameters, not
         // from an `AiNode`, so there are no per-node defaults to apply.
-        Ok(Client {
-            provider,
-            node_defaults: None,
-        })
+        Ok(Client::single(provider, None))
     }
 }
 
@@ -1197,15 +1522,18 @@ pub fn create_provider_from_node(node_id: &str, node: &AiNode) -> Result<Box<dyn
                 .clone()
                 .with_context(|| format!("No model for Foundry node '{}'", node_id))?;
             let auth = resolve_azure_auth(node, node_id)?;
-            Ok(Box::new(match node.api_version.clone() {
-                Some(version) => crate::foundry::FoundryClient::with_api_version(
-                    endpoint.clone(),
-                    model.clone(),
-                    version,
-                    auth,
-                ),
-                None => crate::foundry::FoundryClient::new(endpoint, model, auth),
-            }))
+            Ok(Box::new(
+                match node.api_version.clone() {
+                    Some(version) => crate::foundry::FoundryClient::with_api_version(
+                        endpoint.clone(),
+                        model.clone(),
+                        version,
+                        auth,
+                    ),
+                    None => crate::foundry::FoundryClient::new(endpoint, model, auth),
+                }
+                .with_node_id(node_id),
+            ))
         }
         ProviderKind::VertexAi => {
             let project = node
@@ -1244,175 +1572,241 @@ pub fn create_provider_from_node(node_id: &str, node: &AiNode) -> Result<Box<dyn
 mod tests {
     use super::*;
 
-    /// Answers every eval question from canned JSON chosen by question type,
-    /// recording prompts and tracking peak concurrency.
-    struct MockJudge {
-        prompts: Mutex<Vec<String>>,
-        in_flight: AtomicUsize,
-        peak: AtomicUsize,
-        fail_on: Option<&'static str>,
-    }
-
-    impl MockJudge {
-        fn new(fail_on: Option<&'static str>) -> Self {
-            Self {
-                prompts: Mutex::new(Vec::new()),
-                in_flight: AtomicUsize::new(0),
-                peak: AtomicUsize::new(0),
-                fail_on,
-            }
-        }
-    }
+    /// A decision model that answers every yes/no question with 0.9.
+    struct FixedJudge;
 
     #[async_trait]
-    impl Provider for MockJudge {
+    impl Provider for FixedJudge {
         fn name(&self) -> &str {
-            "mock-judge"
+            "fixed"
         }
 
         async fn chat(
             &self,
-            messages: &[Message],
+            _messages: &[Message],
             _options: Option<&ChatOptions>,
         ) -> Result<ChatResponse> {
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(now, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            let prompt = messages.last().unwrap().content.text().to_string();
-            self.prompts.lock().unwrap().push(prompt.clone());
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            if let Some(marker) = self.fail_on
-                && prompt.contains(marker)
-            {
-                anyhow::bail!("boom");
-            }
-            let content = if prompt.contains("(yes/no)") {
-                r#"{"probability": 0.9, "rationale": "yes-ish"}"#
-            } else if prompt.contains("(choose one)") {
-                r#"{"probabilities": {"a": 0.7, "b": 0.3}, "rationale": "a"}"#
-            } else {
-                r#"{"probabilities": {"0": 0.0, "1": 1.0}, "rationale": "high"}"#
-            };
-            Ok(ChatResponse {
-                content: content.to_string(),
-                model: "mock-model".to_string(),
-                usage: Some(crate::types::Usage {
-                    prompt_tokens: 10,
-                    completion_tokens: 2,
-                    total_tokens: 12,
-                }),
-            })
+            unreachable!("eval must not fall back to chat")
+        }
+
+        async fn evaluate_with(
+            &self,
+            _state: &serde_json::Value,
+            questions: &crate::eval::Questions,
+            _options: &EvalOptions,
+        ) -> Result<EvalResponse> {
+            let answers = questions
+                .keys()
+                .map(|id| (id.clone(), Answer::YesNo { probability: 0.9 }))
+                .collect();
+            Ok(EvalResponse::new(
+                answers,
+                "fixed",
+                None,
+                crate::eval::Calibration::Measured,
+                BTreeMap::new(),
+            ))
         }
     }
 
-    fn mixed_questions(n_yes_no: usize) -> crate::eval::Questions {
-        let mut qs = crate::eval::Questions::new();
-        for i in 0..n_yes_no {
-            qs.insert(
-                format!("yn{i}"),
-                crate::eval::Question::yes_no(format!("question {i}?")),
-            );
+    /// Chat only, like every provider without a decision model.
+    struct ChatOnly;
+
+    #[async_trait]
+    impl Provider for ChatOnly {
+        fn name(&self) -> &str {
+            "openai"
         }
-        qs.insert(
-            "pick".into(),
-            crate::eval::Question::choice("pick one")
-                .option_bare("a")
-                .option_bare("b"),
+
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _options: Option<&ChatOptions>,
+        ) -> Result<ChatResponse> {
+            panic!("eval must not be emulated over chat")
+        }
+    }
+
+    /// A decision node that fails with `status` (or answers when `None`),
+    /// counting its calls.
+    struct Scripted {
+        status: Option<u16>,
+        body: &'static str,
+        calls: std::sync::Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _options: Option<&ChatOptions>,
+        ) -> Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.status {
+                None => Ok(ChatResponse {
+                    content: "ok".into(),
+                    model: "m".into(),
+                    usage: None,
+                }),
+                Some(status) => Err(crate::error::api_error(
+                    status,
+                    self.body,
+                    format!("HTTP {status}"),
+                )),
+            }
+        }
+
+        async fn evaluate_with(
+            &self,
+            state: &serde_json::Value,
+            questions: &crate::eval::Questions,
+            options: &EvalOptions,
+        ) -> Result<EvalResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.status {
+                None => FixedJudge.evaluate_with(state, questions, options).await,
+                Some(0) => Err(ClientError::Unsupported("box question".into()).into()),
+                Some(status) => Err(crate::error::api_error(
+                    status,
+                    self.body,
+                    format!("HTTP {status}"),
+                )),
+            }
+        }
+    }
+
+    fn scripted(id: &str, status: Option<u16>) -> (Client, std::sync::Arc<AtomicUsize>) {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut client = Client::single(
+            Box::new(Scripted {
+                status,
+                body: "",
+                calls: calls.clone(),
+            }),
+            None,
         );
-        qs.insert(
-            "rate".into(),
-            crate::eval::Question::score("rate it").levels(["lo", "hi"]),
-        );
-        qs
+        client.node = Some((id.to_string(), AiNode::new(ProviderKind::TypeSafe)));
+        (client, calls)
+    }
+
+    fn chain(mut primary: Client, fallbacks: Vec<Client>) -> Client {
+        primary.fallbacks = fallbacks;
+        primary
     }
 
     #[tokio::test]
-    async fn chat_emulation_asks_one_call_per_question() {
-        let client = Client::from_provider(Box::new(MockJudge::new(None)));
-        let resp = client
-            .eval("some state", &mixed_questions(1))
+    async fn out_of_credits_fails_over_and_benches_the_node() {
+        let (jev, jev_calls) = scripted("typesafe/jev", Some(402));
+        let (dec, dec_calls) = scripted("foundry/decision", None);
+        let notices = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = notices.clone();
+        let client =
+            chain(jev, vec![dec]).on_failover(move |n| seen.lock().unwrap().push(n.to_string()));
+        let q = || crate::eval::Question::yes_no("ok?");
+        assert_eq!(
+            client.eval_one("s", q()).await.unwrap().as_yes_no(),
+            Some(0.9)
+        );
+        assert_eq!(client.served_node().unwrap().0, "foundry/decision");
+        assert_eq!(
+            *notices.lock().unwrap(),
+            vec!["typesafe/jev (out of credits) failed; used foundry/decision".to_string()]
+        );
+        client.eval_one("s", q()).await.unwrap();
+        assert_eq!(
+            jev_calls.load(Ordering::SeqCst),
+            1,
+            "benched after running dry"
+        );
+        assert_eq!(dec_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            notices.lock().unwrap().len(),
+            1,
+            "one notice, not one per call"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limits_fail_over_without_benching() {
+        let (a, a_calls) = scripted("a", Some(429));
+        let (b, _) = scripted("b", None);
+        let client = chain(a, vec![b]);
+        client.chat(&[Message::user("hi")]).await.unwrap();
+        client.chat(&[Message::user("hi")]).await.unwrap();
+        assert_eq!(
+            a_calls.load(Ordering::SeqCst),
+            2,
+            "a transient failure is retried next time"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_requests_move_on_and_bad_requests_do_not() {
+        let (a, _) = scripted("a", Some(0));
+        let (b, _) = scripted("b", None);
+        chain(a, vec![b])
+            .eval_one("s", crate::eval::Question::yes_no("ok?"))
             .await
             .unwrap();
-        assert_eq!(resp.answers.len(), 3);
-        assert_eq!(resp.calibration, crate::eval::Calibration::SelfReported);
-        assert_eq!(resp.answers["yn0"].as_yes_no(), Some(0.9));
-        assert_eq!(resp.answers["pick"].as_choice(), Some("a"));
-        assert_eq!(resp.answers["rate"].as_score(), Some(1.0));
-        assert_eq!(resp.rationale["pick"], "a");
-        assert_eq!(resp.model, "mock-model");
-        let usage = resp.usage.unwrap();
-        assert_eq!((usage.prompt_tokens, usage.total_tokens), (30, 36));
+
+        let (a, _) = scripted("a", Some(422));
+        let (b, b_calls) = scripted("b", None);
+        let err = chain(a, vec![b])
+            .eval_one("s", crate::eval::Question::yes_no("ok?"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 422", "the original error, untouched");
+        assert_eq!(b_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn chat_emulation_runs_concurrently_but_capped() {
-        let judge = std::sync::Arc::new(MockJudge::new(None));
-        struct Shared(std::sync::Arc<MockJudge>);
-        #[async_trait]
-        impl Provider for Shared {
-            fn name(&self) -> &str {
-                "shared"
-            }
-            async fn chat(
-                &self,
-                messages: &[Message],
-                options: Option<&ChatOptions>,
-            ) -> Result<ChatResponse> {
-                self.0.chat(messages, options).await
-            }
+    async fn when_every_node_fails_the_error_names_each_and_keeps_its_kind() {
+        let (a, _) = scripted("a", Some(402));
+        let (b, _) = scripted("b", Some(503));
+        let err = chain(a, vec![b])
+            .chat(&[Message::user("hi")])
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert_eq!(msg, "every node failed: a: HTTP 402; then b: HTTP 503");
+        assert_eq!(error_kind(&err), ErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn an_unbuildable_node_is_skipped_for_its_fallback() {
+        let (mut a, _) = scripted("a", None);
+        a.unbuildable = Some("TYPESAFE_API_KEY is not set".into());
+        let (b, _) = scripted("b", None);
+        let client = chain(a, vec![b]);
+        client.chat(&[Message::user("hi")]).await.unwrap();
+        assert_eq!(client.served_node().unwrap().0, "b");
+    }
+
+    #[test]
+    fn for_capability_in_builds_the_configured_fallbacks() {
+        let mut config = Config::default();
+        for id in ["ollama/a", "ollama/b", "ollama/c"] {
+            let mut node = AiNode::new(ProviderKind::Ollama);
+            node.model = Some("m".into());
+            node.capabilities = vec![crate::config::Capability::Chat];
+            config.nodes.insert(id.into(), node);
         }
-        let client = Client::from_provider(Box::new(Shared(judge.clone())));
-        client.eval("s", &mixed_questions(8)).await.unwrap();
-        assert_eq!(judge.prompts.lock().unwrap().len(), 10);
-        let peak = judge.peak.load(Ordering::SeqCst);
-        assert!(
-            peak > 1 && peak <= crate::eval_chat::MAX_IN_FLIGHT,
-            "peak {peak}"
-        );
-    }
-
-    #[tokio::test]
-    async fn chat_emulation_failure_names_the_question() {
-        let client = Client::from_provider(Box::new(MockJudge::new(Some("rate it"))));
-        let err = format!(
-            "{:#}",
-            client.eval("s", &mixed_questions(1)).await.unwrap_err()
-        );
-        assert!(err.contains("'rate'") && err.contains("boom"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn chat_emulation_stops_launching_calls_after_a_failure() {
-        let judge = std::sync::Arc::new(MockJudge::new(Some("question 0?")));
-        struct Shared(std::sync::Arc<MockJudge>);
-        #[async_trait]
-        impl Provider for Shared {
-            fn name(&self) -> &str {
-                "shared"
-            }
-            async fn chat(
-                &self,
-                messages: &[Message],
-                options: Option<&ChatOptions>,
-            ) -> Result<ChatResponse> {
-                self.0.chat(messages, options).await
-            }
-        }
-        let client = Client::from_provider(Box::new(Shared(judge.clone())));
-        let qs = mixed_questions(12);
-        let total = qs.len();
-        let err = format!("{:#}", client.eval("s", &qs).await.unwrap_err());
-        assert!(err.contains("'yn0'") && err.contains("boom"), "{err}");
-        let calls = judge.prompts.lock().unwrap().len();
-        assert!(
-            calls <= crate::eval_chat::MAX_IN_FLIGHT + 1 && calls < total,
-            "{calls} calls for {total} questions"
-        );
+        config.set_default_for("chat", "ollama/a").unwrap();
+        config
+            .set_fallbacks_for("chat", &["ollama/c", "ollama/b"])
+            .unwrap();
+        let client = Client::for_capability_in(&config, "chat").unwrap();
+        assert_eq!(client.node_ids(), vec!["ollama/a", "ollama/c", "ollama/b"]);
     }
 
     #[tokio::test]
     async fn eval_one_returns_the_single_answer() {
-        let client = Client::from_provider(Box::new(MockJudge::new(None)));
+        let client = Client::from_provider(Box::new(FixedJudge));
         let answer = client
             .eval_one("s", crate::eval::Question::yes_no("ok?"))
             .await
@@ -1420,89 +1814,15 @@ mod tests {
         assert_eq!(answer.as_yes_no(), Some(0.9));
     }
 
-    /// Records whether each chat call carried image parts, and its prompt.
-    struct ImageJudge(Mutex<Vec<(bool, String)>>);
-
-    #[async_trait]
-    impl Provider for ImageJudge {
-        fn name(&self) -> &str {
-            "image-judge"
-        }
-
-        async fn chat(
-            &self,
-            messages: &[Message],
-            _options: Option<&ChatOptions>,
-        ) -> Result<ChatResponse> {
-            let last = messages.last().unwrap();
-            self.0.lock().unwrap().push((
-                last.content.has_attachments(),
-                last.content.text().to_string(),
-            ));
-            Ok(ChatResponse {
-                content: r#"{"probability":0.8,"rationale":"seen"}"#.to_string(),
-                model: "vision".to_string(),
-                usage: None,
-            })
-        }
-    }
-
-    fn tiny_png() -> Vec<u8> {
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        data.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
-        data.extend_from_slice(&400u32.to_be_bytes());
-        data.extend_from_slice(&300u32.to_be_bytes());
-        data
-    }
-
     #[tokio::test]
-    async fn chat_eval_attaches_images_and_names_their_references() {
-        let judge = std::sync::Arc::new(ImageJudge(Mutex::new(Vec::new())));
-        struct Shared(std::sync::Arc<ImageJudge>);
-        #[async_trait]
-        impl Provider for Shared {
-            fn name(&self) -> &str {
-                "shared"
-            }
-            async fn chat(
-                &self,
-                messages: &[Message],
-                options: Option<&ChatOptions>,
-            ) -> Result<ChatResponse> {
-                self.0.chat(messages, options).await
-            }
-        }
-        let client = Client::from_provider(Box::new(Shared(judge.clone())));
-        let image = crate::eval::EvalImage::new("img-door", tiny_png()).unwrap();
-        let mut qs = crate::eval::Questions::new();
-        qs.insert(
-            "person".into(),
-            crate::eval::Question::yes_no("Is there a person in `image`?"),
-        );
-        let response = client
-            .eval_with(
-                serde_json::json!({"image": "img-door"}),
-                &qs,
-                &EvalOptions::new().image(image),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.answers["person"].as_yes_no(), Some(0.8));
-        let calls = judge.0.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].0, "image part attached");
-        assert!(calls[0].1.contains("1. img-door"), "{}", calls[0].1);
-    }
-
-    #[tokio::test]
-    async fn chat_eval_refuses_box_questions() {
-        let client = Client::from_provider(Box::new(MockJudge::new(None)));
+    async fn eval_on_a_chat_provider_is_unsupported_and_never_chats() {
+        let client = Client::from_provider(Box::new(ChatOnly));
         let err = client
-            .eval_one("s", crate::eval::Question::bounding_box("the mug"))
+            .eval_one("s", crate::eval::Question::yes_no("ok?"))
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("TypeSafe"), "{err}");
+        assert!(err.contains("decision model"), "{err}");
     }
 
     #[tokio::test]
@@ -1530,13 +1850,13 @@ mod tests {
             }
         }
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let client = Client {
-            provider: Box::new(Spy(seen.clone())),
-            node_defaults: Some(BTreeMap::from([(
+        let client = Client::single(
+            Box::new(Spy(seen.clone())),
+            Some(BTreeMap::from([(
                 "eval.long_context".to_string(),
                 "true".to_string(),
             )])),
-        };
+        );
         let qs = crate::eval::Questions::new();
         client.eval("s", &qs).await.unwrap();
         client
@@ -1544,18 +1864,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![Some(true), Some(false)]);
-    }
-
-    #[tokio::test]
-    async fn eval_rejects_invalid_questions_before_calling() {
-        let judge = MockJudge::new(None);
-        let client = Client::from_provider(Box::new(judge));
-        let err = client
-            .eval("s", &crate::eval::Questions::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("at least one question"), "{err}");
     }
 
     #[test]
@@ -2096,10 +2404,7 @@ mod tests {
         provider: Box<dyn Provider>,
         defaults: Option<BTreeMap<String, String>>,
     ) -> Client {
-        Client {
-            provider,
-            node_defaults: defaults,
-        }
+        Client::single(provider, defaults)
     }
 
     fn defaults_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

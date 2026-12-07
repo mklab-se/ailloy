@@ -152,32 +152,6 @@ pub fn print_ai_status(app_name: &str, capabilities: &[&str]) -> Result<()> {
             .map(|(_, l)| *l)
             .unwrap_or(cap_key);
 
-        if cap_key == "eval"
-            && !config.defaults.contains_key("eval")
-            && let Ok((chat_id, chat_node)) = config.default_chat_node()
-        {
-            if chat_node.provider == crate::config::ProviderKind::LocalAgent {
-                println!(
-                    "  {} {}: {} {}",
-                    "⚠".yellow().bold(),
-                    label,
-                    chat_id.bold(),
-                    "(default chat node is a local agent and cannot serve eval; set \
-                     defaults.eval to a TypeSafe or API chat node)"
-                        .yellow()
-                );
-                continue;
-            }
-            println!(
-                "  {} {}: {} {}",
-                "✓".green().bold(),
-                label,
-                chat_id.bold(),
-                "(default chat node; set defaults.eval to use a TypeSafe node)".dimmed()
-            );
-            continue;
-        }
-
         match config.defaults.get(cap_key) {
             Some(node_id) => {
                 if let Some((_, node)) = config.get_node(node_id) {
@@ -193,6 +167,14 @@ pub fn print_ai_status(app_name: &str, capabilities: &[&str]) -> Result<()> {
                         && let Some(warning) = crate::retirement::retirement_warning(model)
                     {
                         println!("    {} {}", "⚠".yellow().bold(), warning.yellow());
+                    }
+                    let fallbacks: Vec<&str> = config
+                        .fallback_nodes_for(cap_key)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    if !fallbacks.is_empty() {
+                        println!("    {} {}", "then:".dimmed(), fallbacks.join(", ").dimmed());
                     }
                 } else {
                     println!(

@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking changes
+
+- `Config` has a new public field, `fallbacks`; code building `Config` with a struct literal adds
+  `fallbacks: BTreeMap::new()` (or uses `Config::default()`)
+- Errors from decision models (TypeSafe, Microsoft-Decision) are now `ProviderError`s classified
+  from the response body (so out-of-credit wording is recognised) instead of `ClientError::Api`;
+  use `ailloy::error_kind` to classify them. Requests Microsoft-Decision can't serve (box, long
+  context) fail with `ClientError::Unsupported`
+
+- Eval needs a decision model. Chat nodes (OpenAI, Anthropic, Azure OpenAI, Foundry chat, Vertex,
+  Ollama) no longer answer eval: `Provider::evaluate` and `Provider::evaluate_with` default to
+  `ClientError::Unsupported` ("eval needs a decision model"), and
+  `ProviderKind::supports_task("eval")` is true only for `typesafe` and `microsoft-foundry`.
+  Custom providers that relied on the chat default must override `evaluate_with` to answer eval
+- `defaults.eval` no longer falls back to the default chat node: `Config::default_eval_node()`
+  (and `ailloy eval` without `--node`) errors when it is unset, pointing at `ailloy ai config`
+- `Calibration::SelfReported` and `EvalResponse::rationale` stay in the API but no built-in
+  backend produces them any more. See `MIGRATION.md`
+
+### Added
+
+- Microsoft-Decision on Microsoft Foundry: a `microsoft-foundry` node whose `model` is a
+  Microsoft-Decision deployment (for example `Decision-1.1`) answers eval at
+  `{endpoint}/providers/microsoft/v1/systemone` with the node's usual Azure auth (`az` CLI token
+  or API key). Same System One wire format and measured probabilities as TypeSafe Jev; images
+  work without an opt-in header or TypeSafe's size limits. Box questions and long context are
+  TypeSafe-only and are rejected before sending
+- Failover: `fallbacks.<capability>` in the config (a separate key, so older ailloy versions sharing
+  the file keep reading it) lists nodes tried in order when a node is out of credits, refuses the
+  credentials or has none, is rate limited or unavailable after retries, can't be reached, or can't
+  serve the request. Chat, image, video and eval through `Client::for_capability` /
+  `Client::from_config`, and `ailloy eval` without `--node`; never embeddings, never an explicit
+  node. Nodes out of credits or refusing credentials are skipped for the rest of the client's
+  life. `Client::on_failover`, `Client::served_node` and `Client::node_ids` (also on the blocking
+  client), `FailoverNotice`/`FailedNode`, `Config::fallback_nodes_for`/`set_fallbacks_for`/
+  `remove_from_fallbacks`, `Client::for_capability_in`. `ailloy ai config set|get|unset
+  fallbacks.<cap>`; `ailloy ai status` shows the order. The eval cost line prices the node that
+  answered
+
+### Removed
+
+- Chat emulation of eval (one structured-output chat call per question, self-reported
+  probabilities and rationale lines)
+
 ## [3.3.0] - 2026-11-10
 
 ### Added

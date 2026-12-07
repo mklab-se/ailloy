@@ -183,7 +183,7 @@ pub enum AiConfigCommands {
     /// Show full configuration
     Show,
 
-    /// Set a config value (dot notation: defaults.chat, nodes.openai/gpt-4o.model)
+    /// Set a config value (dot notation: defaults.chat, fallbacks.eval (comma-separated), nodes.openai/gpt-4o.model)
     Set {
         /// Key in dot notation
         key: String,
@@ -191,13 +191,13 @@ pub enum AiConfigCommands {
         value: String,
     },
 
-    /// Get a config value (dot notation: defaults.chat, nodes.openai/gpt-4o)
+    /// Get a config value (dot notation: defaults.chat, fallbacks.eval, nodes.openai/gpt-4o)
     Get {
         /// Key in dot notation
         key: String,
     },
 
-    /// Remove a config value (dot notation: defaults.chat, nodes.openai/gpt-4o)
+    /// Remove a config value (dot notation: defaults.chat, fallbacks.eval, nodes.openai/gpt-4o)
     Unset {
         /// Key in dot notation
         key: String,
@@ -253,7 +253,7 @@ pub struct EvalArgs {
     #[arg(long)]
     pub context: Option<String>,
 
-    /// Judge node (defaults to defaults.eval, then the default chat node)
+    /// Judge node (defaults to defaults.eval, failing over to fallbacks.eval; an explicit node never fails over)
     #[arg(short, long, add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
     pub node: Option<String>,
 

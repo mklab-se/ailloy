@@ -89,6 +89,14 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
         ["defaults", task] => {
             config.defaults.insert(task.to_string(), value.to_string());
         }
+        ["fallbacks", task] => {
+            let ids: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect();
+            config.set_fallbacks_for(task, &ids)?;
+        }
         ["nodes", id, field] => {
             if let Some(node) = config.get_node_mut(id) {
                 set_node_field(node, field, value)?;
@@ -123,7 +131,7 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "Invalid key '{}'. Keys must start with 'defaults.' or 'nodes.'",
+                "Invalid key '{}'. Keys must start with 'defaults.', 'fallbacks.' or 'nodes.'",
                 key
             );
         }
@@ -141,6 +149,11 @@ pub fn run_get(key: &str) -> Result<()> {
         ["defaults", task] => {
             if let Some(value) = config.defaults.get(*task) {
                 println!("{}", value);
+            }
+        }
+        ["fallbacks", task] => {
+            if let Some(list) = config.fallbacks.get(*task) {
+                println!("{}", list.join(","));
             }
         }
         ["nodes", id] => {
@@ -165,7 +178,7 @@ pub fn run_get(key: &str) -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "Invalid key '{}'. Keys must start with 'defaults.' or 'nodes.'",
+                "Invalid key '{}'. Keys must start with 'defaults.', 'fallbacks.' or 'nodes.'",
                 key
             );
         }
@@ -182,6 +195,9 @@ pub fn run_unset(key: &str) -> Result<()> {
         ["defaults", task] => {
             config.unset_default(task);
         }
+        ["fallbacks", task] => {
+            config.fallbacks.remove(*task);
+        }
         ["nodes", id] => {
             config.remove_node(id);
         }
@@ -193,7 +209,7 @@ pub fn run_unset(key: &str) -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "Invalid key '{}'. Keys must start with 'defaults.' or 'nodes.'",
+                "Invalid key '{}'. Keys must start with 'defaults.', 'fallbacks.' or 'nodes.'",
                 key
             );
         }

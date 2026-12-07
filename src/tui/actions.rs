@@ -37,6 +37,7 @@ pub fn delete_node(config: &mut Config, id: &str) -> Result<()> {
     }
     config.nodes.remove(id);
     config.defaults.retain(|_, v| v != id);
+    config.remove_from_fallbacks(id);
     Ok(())
 }
 

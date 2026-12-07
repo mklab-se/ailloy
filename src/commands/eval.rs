@@ -647,7 +647,7 @@ pub async fn run(args: EvalArgs, quiet: bool) -> u8 {
     if let Err(e) = ailloy::eval::validate_questions(&questions) {
         return usage_error(&format!("{e:#}"));
     }
-    let (client, node) = match build_client(args.node.as_deref()) {
+    let (client, node) = match build_client(args.node.as_deref(), quiet) {
         Ok(pair) => pair,
         Err(e) => return usage_error(&format!("{e:#}")),
     };
@@ -665,17 +665,30 @@ pub async fn run(args: EvalArgs, quiet: bool) -> u8 {
     }
 }
 
-/// Build the judge client and return its node (for pricing). Failures here
-/// are config errors (exit 2).
-fn build_client(node: Option<&str>) -> Result<(Client, AiNode)> {
+/// Build the judge client and return its node (for pricing). Without
+/// `--node` the client fails over along `fallbacks.eval`, saying so on
+/// stderr unless quiet. Failures here are config errors (exit 2).
+fn build_client(node: Option<&str>, quiet: bool) -> Result<(Client, AiNode)> {
     let config = Config::load()?;
-    let (id, ai_node) = match node {
-        Some(node) => config.get_node(node).with_context(|| {
-            format!("Node '{node}' not found in config. Run `ailloy ai config` to add it.")
-        })?,
-        None => config.default_eval_node()?,
-    };
-    Ok((Client::with_node(id)?, ai_node.clone()))
+    match node {
+        Some(node) => {
+            let (id, ai_node) = config.get_node(node).with_context(|| {
+                format!("Node '{node}' not found in config. Run `ailloy ai config` to add it.")
+            })?;
+            Ok((Client::with_node(id)?, ai_node.clone()))
+        }
+        None => {
+            let (_, ai_node) = config.default_eval_node()?;
+            let ai_node = ai_node.clone();
+            let mut client = Client::for_capability_in(&config, "eval")?;
+            if !quiet {
+                client = client.on_failover(|notice| {
+                    eprintln!("{} {notice}", "failover:".yellow().bold());
+                });
+            }
+            Ok((client, ai_node))
+        }
+    }
 }
 
 /// The judge to ask, and how to report on it.
@@ -726,7 +739,14 @@ async fn evaluate(
         {
             eprintln!(
                 "{}",
-                super::util::usage_line(target.node, &Capability::Eval, usage)
+                super::util::usage_line(
+                    target
+                        .client
+                        .served_node()
+                        .map_or(target.node, |(_, node)| node),
+                    &Capability::Eval,
+                    usage
+                )
             );
         }
     }

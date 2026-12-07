@@ -100,19 +100,6 @@ impl Provider for LocalAgentClient {
         &self.binary
     }
 
-    async fn evaluate(
-        &self,
-        _state: &serde_json::Value,
-        _questions: &crate::eval::Questions,
-    ) -> Result<crate::eval::EvalResponse> {
-        Err(crate::error::ClientError::Unsupported(format!(
-            "eval on local agent '{}': CLI agents cannot follow a JSON schema; \
-             use a TypeSafe or API chat node (run `ailloy ai config`)",
-            self.binary
-        ))
-        .into())
-    }
-
     async fn chat(
         &self,
         messages: &[Message],

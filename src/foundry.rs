@@ -1,7 +1,9 @@
 //! Microsoft Foundry client.
 //!
 //! Supports chat completions and streaming via the Model
-//! Inference API (`*.services.ai.azure.com`).
+//! Inference API (`*.services.ai.azure.com`), images, video, embeddings, and
+//! eval on Microsoft decision deployments (`Microsoft-Decision-1.x`) at
+//! `/providers/microsoft/v1/systemone`.
 
 use std::process::Stdio;
 
@@ -14,6 +16,7 @@ use tracing::debug;
 use crate::azure::AzureAuth;
 use crate::azure::az_cli_token_from_stdout;
 use crate::client::Provider;
+use crate::eval::{EvalOptions, EvalResponse, Questions};
 use crate::mai_images;
 use crate::openai_images::{
     ImageFlavor, build_edits_form, build_generations_body, parse_images_response, wants_edits,
@@ -22,6 +25,7 @@ use crate::types::{
     ChatOptions, ChatResponse, ChatStream, EmbedOptions, EmbedResponse, ImageOptions,
     ImageResponse, Message, StreamEvent, Usage, VideoJob, VideoOptions, VideoResponse,
 };
+use crate::typesafe::{SystemOneCall, Vendor, evaluate_systemone};
 use crate::video_jobs::VideoJobsApi;
 
 /// Client for Microsoft Foundry (AI Services).
@@ -33,6 +37,8 @@ pub struct FoundryClient {
     /// `None` (the default) uses the unified `/openai/v1/` surface.
     api_version: Option<String>,
     auth: AzureAuth,
+    /// Config node id, so errors can name the node.
+    node_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -186,6 +192,7 @@ impl FoundryClient {
             model: model.into(),
             api_version: None,
             auth,
+            node_id: None,
         }
     }
 
@@ -203,7 +210,19 @@ impl FoundryClient {
             model: model.into(),
             api_version: Some(api_version.into()),
             auth,
+            node_id: None,
         }
+    }
+
+    /// Name the config node, so errors can point at it.
+    pub fn with_node_id(mut self, id: impl Into<String>) -> Self {
+        self.node_id = Some(id.into());
+        self
+    }
+
+    /// Microsoft's System One decision endpoint (Microsoft-Decision models).
+    fn decision_url(&self) -> String {
+        format!("{}/providers/microsoft/v1/systemone", self.base_url())
     }
 
     fn base_url(&self) -> String {
@@ -408,6 +427,40 @@ impl FoundryClient {
 impl Provider for FoundryClient {
     fn name(&self) -> &str {
         "microsoft-foundry"
+    }
+
+    async fn evaluate(
+        &self,
+        state: &serde_json::Value,
+        questions: &Questions,
+    ) -> Result<EvalResponse> {
+        self.evaluate_with(state, questions, &EvalOptions::default())
+            .await
+    }
+
+    /// Eval on a Microsoft decision deployment (`Microsoft-Decision-1.x`).
+    /// The node's model is the deployment name.
+    async fn evaluate_with(
+        &self,
+        state: &serde_json::Value,
+        questions: &Questions,
+        options: &EvalOptions,
+    ) -> Result<EvalResponse> {
+        let auth = self.get_auth_header().await?;
+        evaluate_systemone(
+            &SystemOneCall {
+                client: &self.client,
+                vendor: Vendor::Microsoft,
+                url: self.decision_url(),
+                auth,
+                model: &self.model,
+                node_id: self.node_id.as_deref(),
+            },
+            state,
+            questions,
+            options,
+        )
+        .await
     }
 
     async fn chat(
@@ -771,6 +824,20 @@ impl Provider for FoundryClient {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn decision_url_uses_the_microsoft_provider_path() {
+        let c = FoundryClient::new(
+            "https://res.cognitiveservices.azure.com/",
+            "Decision-1.1",
+            AzureAuth::AzureCli,
+        );
+        assert_eq!(
+            c.decision_url(),
+            "https://res.services.ai.azure.com/providers/microsoft/v1/systemone"
+        );
+    }
+
     use super::*;
 
     #[test]

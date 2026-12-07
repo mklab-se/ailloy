@@ -93,16 +93,7 @@ impl ProviderKind {
                         | Self::MicrosoftFoundry,
                     "embedding"
                 )
-                | (
-                    Self::OpenAi
-                        | Self::Anthropic
-                        | Self::AzureOpenAi
-                        | Self::MicrosoftFoundry
-                        | Self::VertexAi
-                        | Self::Ollama
-                        | Self::TypeSafe,
-                    "eval"
-                )
+                | (Self::TypeSafe | Self::MicrosoftFoundry, "eval")
         )
     }
 
@@ -609,6 +600,15 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, String>,
 
+    /// Failover order per capability: node IDs (or aliases) tried in turn
+    /// when the default node is out of credits, refuses the credentials, is
+    /// unavailable or can't serve the request. Never used for `embedding`
+    /// (vectors from different models don't mix). A separate key, rather
+    /// than a list in `defaults`, so tools on older ailloy versions that
+    /// share this file keep reading it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallbacks: BTreeMap<String, Vec<String>>,
+
     /// User consent for external CLI tools (e.g. "azure-cli" -> true).
     /// Security decisions, not overridable by local `.ailloy.yaml`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -710,6 +710,11 @@ impl Config {
             defaults.insert(k, v);
         }
 
+        let mut fallbacks = global.fallbacks;
+        for (k, v) in local.fallbacks {
+            fallbacks.insert(k, v);
+        }
+
         let mut nodes = global.nodes;
         for (k, v) in local.nodes {
             nodes.insert(k, v);
@@ -723,6 +728,7 @@ impl Config {
             source: ConfigSource::Global,
             nodes,
             defaults,
+            fallbacks,
             consents,
         }
     }
@@ -832,6 +838,7 @@ impl Config {
     pub fn remove_node(&mut self, id: &str) -> bool {
         if self.nodes.remove(id).is_some() {
             self.defaults.retain(|_, v| v != id);
+            self.remove_from_fallbacks(id);
             true
         } else {
             false
@@ -865,23 +872,82 @@ impl Config {
         })
     }
 
+    /// The fallback nodes for a capability, in order, resolved to canonical
+    /// IDs. Entries that name no configured node, repeat an earlier entry or
+    /// the default itself are skipped. Always empty for `embedding`.
+    pub fn fallback_nodes_for(&self, cap: &str) -> Vec<(&str, &AiNode)> {
+        if cap == "embedding" {
+            return Vec::new();
+        }
+        let primary = self
+            .defaults
+            .get(cap)
+            .and_then(|id| self.get_node(id))
+            .map(|(id, _)| id);
+        let mut seen: Vec<&str> = primary.into_iter().collect();
+        let mut out = Vec::new();
+        for entry in self.fallbacks.get(cap).into_iter().flatten() {
+            if let Some((id, node)) = self.get_node(entry)
+                && !seen.contains(&id)
+            {
+                seen.push(id);
+                out.push((id, node));
+            }
+        }
+        out
+    }
+
+    /// Set the fallback order for a capability, validating every node.
+    /// An empty list removes the capability's fallbacks.
+    pub fn set_fallbacks_for(&mut self, capability: &str, node_ids: &[&str]) -> Result<()> {
+        if !ALL_CAPABILITIES.iter().any(|(k, _)| *k == capability) {
+            anyhow::bail!("unknown capability '{capability}'");
+        }
+        if capability == "embedding" {
+            anyhow::bail!(
+                "embedding can't fail over: vectors from different models don't mix, so a \
+                 fallback would silently corrupt an index"
+            );
+        }
+        let mut ids = Vec::new();
+        for id in node_ids {
+            let (canonical, _) = self
+                .get_node(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown node '{id}'"))?;
+            ids.push(canonical.to_string());
+        }
+        if ids.is_empty() {
+            self.fallbacks.remove(capability);
+        } else {
+            self.fallbacks.insert(capability.to_string(), ids);
+        }
+        Ok(())
+    }
+
+    /// Drop a node from every fallback list (empty lists are removed).
+    pub fn remove_from_fallbacks(&mut self, id: &str) {
+        for list in self.fallbacks.values_mut() {
+            list.retain(|v| v != id);
+        }
+        self.fallbacks.retain(|_, list| !list.is_empty());
+    }
+
     /// Convenience: get the default chat node.
     pub fn default_chat_node(&self) -> Result<(&str, &AiNode)> {
         self.default_node_for("chat")
     }
 
-    /// The node that serves `eval`: `defaults.eval` when set, otherwise the
-    /// default chat node (any chat model can emulate evaluation).
+    /// The node that serves `eval`: `defaults.eval`. There is no fallback, since
+    /// only decision models (TypeSafe, Microsoft-Decision on Foundry) answer eval.
     pub fn default_eval_node(&self) -> Result<(&str, &AiNode)> {
         if self.defaults.contains_key("eval") {
             return self.default_node_for("eval");
         }
-        self.default_node_for("chat").map_err(|_| {
-            anyhow::anyhow!(
-                "No node configured for 'eval' and no default chat node to fall back to. \
-                 Run `ailloy ai config` to add a TypeSafe or chat node."
-            )
-        })
+        anyhow::bail!(
+            "No node configured for 'eval'. Eval needs a decision model: add a TypeSafe (Jev) \
+             node, or a Microsoft Foundry node for a Microsoft-Decision deployment, with \
+             `ailloy ai config`."
+        )
     }
 
     /// Set the default node for a capability.
@@ -1032,6 +1098,7 @@ mod tests {
                 },
             )]),
             defaults: BTreeMap::from([("chat".to_string(), "openai/gpt-5.4-mini".to_string())]),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::new(),
         };
 
@@ -1354,6 +1421,7 @@ mod tests {
             source: ConfigSource::Global,
             nodes: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::from([
                 ("azure-cli".to_string(), true),
                 ("gcloud-cli".to_string(), false),
@@ -1390,6 +1458,7 @@ mod tests {
             source: ConfigSource::Global,
             nodes: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::from([("azure-cli".to_string(), true)]),
         };
         let local = Config {
@@ -1397,6 +1466,7 @@ mod tests {
             source: ConfigSource::Global,
             nodes: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::from([("azure-cli".to_string(), false)]),
         };
 
@@ -1414,6 +1484,7 @@ mod tests {
                 sample_node(ProviderKind::OpenAi, "gpt-5.4-mini", vec![Capability::Chat]),
             )]),
             defaults: BTreeMap::from([("chat".to_string(), "openai/gpt-5.4-mini".to_string())]),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::new(),
         };
         let local = Config {
@@ -1424,6 +1495,7 @@ mod tests {
                 sample_node(ProviderKind::Ollama, "llama3.2", vec![Capability::Chat]),
             )]),
             defaults: BTreeMap::from([("chat".to_string(), "ollama/llama".to_string())]),
+            fallbacks: BTreeMap::new(),
             consents: BTreeMap::new(),
         };
 
@@ -1790,22 +1862,90 @@ consents:
     }
 
     #[test]
-    fn eval_supported_by_chat_providers_but_not_local_agents() {
-        for kind in [
-            ProviderKind::OpenAi,
-            ProviderKind::Anthropic,
-            ProviderKind::AzureOpenAi,
-            ProviderKind::MicrosoftFoundry,
-            ProviderKind::VertexAi,
-            ProviderKind::Ollama,
-        ] {
+    fn eval_supported_only_by_decision_model_providers() {
+        for kind in [ProviderKind::TypeSafe, ProviderKind::MicrosoftFoundry] {
             assert!(kind.supports_capability(&Capability::Eval), "{kind}");
             assert!(
                 kind.supported_capabilities().contains(&Capability::Eval),
                 "{kind}"
             );
         }
-        assert!(!ProviderKind::LocalAgent.supports_capability(&Capability::Eval));
+        for kind in [
+            ProviderKind::OpenAi,
+            ProviderKind::Anthropic,
+            ProviderKind::AzureOpenAi,
+            ProviderKind::VertexAi,
+            ProviderKind::Ollama,
+            ProviderKind::LocalAgent,
+        ] {
+            assert!(!kind.supports_capability(&Capability::Eval), "{kind}");
+        }
+    }
+
+    #[test]
+    fn fallbacks_resolve_aliases_and_skip_unknown_repeats_and_the_default() {
+        let mut config = config_with(
+            &[
+                ("typesafe/jev", ProviderKind::TypeSafe),
+                (
+                    "microsoft-foundry/Decision-1.1",
+                    ProviderKind::MicrosoftFoundry,
+                ),
+            ],
+            &[("eval", "typesafe/jev")],
+        );
+        config
+            .nodes
+            .get_mut("microsoft-foundry/Decision-1.1")
+            .unwrap()
+            .alias = Some("decision".into());
+        config.fallbacks.insert(
+            "eval".into(),
+            vec![
+                "typesafe/jev".into(),
+                "gone".into(),
+                "decision".into(),
+                "microsoft-foundry/Decision-1.1".into(),
+            ],
+        );
+        let ids: Vec<&str> = config
+            .fallback_nodes_for("eval")
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, vec!["microsoft-foundry/Decision-1.1"]);
+    }
+
+    #[test]
+    fn embeddings_never_fail_over() {
+        let mut config = config_with(&[("openai/e", ProviderKind::OpenAi)], &[]);
+        config
+            .fallbacks
+            .insert("embedding".into(), vec!["openai/e".into()]);
+        assert!(config.fallback_nodes_for("embedding").is_empty());
+        let err = config
+            .set_fallbacks_for("embedding", &["openai/e"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vectors"), "{err}");
+    }
+
+    #[test]
+    fn fallbacks_round_trip_and_are_pruned_with_their_node() {
+        let yaml = "nodes:\n  typesafe/jev:\n    provider: typesafe\n  ollama/b:\n    provider: ollama\n\
+                    defaults:\n  eval: typesafe/jev\nfallbacks:\n  chat:\n  - ollama/b\n";
+        let mut config: Config = serde_norway::from_str(yaml).unwrap();
+        assert_eq!(config.fallbacks["chat"], vec!["ollama/b".to_string()]);
+        let back: Config =
+            serde_norway::from_str(&serde_norway::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.fallbacks, config.fallbacks);
+        assert!(config.remove_node("ollama/b"));
+        assert!(config.fallbacks.is_empty());
+        let err = config
+            .set_fallbacks_for("eval", &["nope"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown node 'nope'"), "{err}");
     }
 
     fn config_with(nodes: &[(&str, ProviderKind)], defaults: &[(&str, &str)]) -> Config {
@@ -1826,20 +1966,30 @@ consents:
         let config = config_with(
             &[
                 ("openai/a", ProviderKind::OpenAi),
-                ("ollama/b", ProviderKind::Ollama),
+                (
+                    "microsoft-foundry/Decision-1.1",
+                    ProviderKind::MicrosoftFoundry,
+                ),
             ],
-            &[("chat", "openai/a"), ("eval", "ollama/b")],
+            &[
+                ("chat", "openai/a"),
+                ("eval", "microsoft-foundry/Decision-1.1"),
+            ],
         );
-        assert_eq!(config.default_eval_node().unwrap().0, "ollama/b");
+        assert_eq!(
+            config.default_eval_node().unwrap().0,
+            "microsoft-foundry/Decision-1.1"
+        );
     }
 
     #[test]
-    fn default_eval_node_falls_back_to_chat() {
+    fn default_eval_node_never_falls_back_to_chat() {
         let config = config_with(
             &[("openai/a", ProviderKind::OpenAi)],
             &[("chat", "openai/a")],
         );
-        assert_eq!(config.default_eval_node().unwrap().0, "openai/a");
+        let err = config.default_eval_node().unwrap_err().to_string();
+        assert!(err.contains("decision model"), "{err}");
     }
 
     #[test]

@@ -323,7 +323,7 @@ ailloy chat "List three Swedish cities as JSON" --json
 
 ## Evaluate (typed questions)
 
-`ailloy eval` asks typed questions about any input and turns the answers into script-friendly exit codes, built for integration tests of AI-powered tools. Traditional assertions cannot check non-deterministic output; a judge can. Three question types: yes/no, choice and score. Every answer carries probabilities and a confidence.
+`ailloy eval` asks typed questions about any input and turns the answers into script-friendly exit codes, built for integration tests of AI-powered tools. Traditional assertions cannot check non-deterministic output; a judge can. Three question types: yes/no, choice and score. Every answer carries measured probabilities and a confidence. Eval needs a decision model: TypeSafe Jev or Microsoft-Decision on Microsoft Foundry (chat models do not answer eval).
 
 ```bash
 # Yes/no: exit 0 when p(yes) >= threshold (default 0.5)
@@ -343,7 +343,7 @@ ailloy eval "$reply" --score "How frustrated is the customer?" \
 # Several questions over one input, JSON out
 ailloy eval -f ticket.txt --questions checks.yaml --json
 
-# Images: judge a photo, or find where something is in it (box, TypeSafe Jev 1.14+)
+# Images: judge a photo, or find where something is in it (box: TypeSafe Jev 1.14+ only)
 ailloy eval --attach door.jpg --yes-no 'Is there a person in `image`?'
 ailloy eval --attach kitchen.jpg --box 'the coffee mug in `image`'
 ```
@@ -367,11 +367,11 @@ questions:
     min_confidence: 0.6
 ```
 
-Options: input as an argument, `--file`, stdin, or `--attach` images (PNG/JPEG; one image is `image` in the state, several are `images`); `--long-context` for documents beyond TypeSafe's default 64k-token limit; `--context` for background; `--node` to pick the judge (otherwise `defaults.eval`, then the default chat node); `--min-confidence` to flag shaky answers; `--json` for structured output. Exit codes: `0` pass, `1` a gate failed, `2` usage or config error, `3` provider error, `4` gates passed but an answer is below the confidence floor. See `examples/eval.sh` for the full pattern.
+Options: input as an argument, `--file`, stdin, or `--attach` images (PNG/JPEG; one image is `image` in the state, several are `images`); `--long-context` for documents beyond TypeSafe's default 64k-token limit; `--context` for background; `--node` to pick the judge (otherwise `defaults.eval`; there is no fallback to a chat node); `--min-confidence` to flag shaky answers; `--json` for structured output. Exit codes: `0` pass, `1` a gate failed, `2` usage or config error, `3` provider error, `4` gates passed but an answer is below the confidence floor. See `examples/eval.sh` for the full pattern.
 
-**Threshold guidance.** Answers vary slightly between runs. Jev is mostly identical run to run (TypeSafe's cookbook measured a std dev of 0 to about 0.008); chat models varied by 0.01 to 0.12 in our measurement. Keep gates away from typical values. Batching is free on TypeSafe nodes; on chat nodes each question is its own call, so large documents with many questions belong on a TypeSafe node.
+**Threshold guidance.** Answers vary slightly between runs. Jev is mostly identical run to run (TypeSafe's cookbook measured a std dev of 0 to about 0.008). Keep gates away from typical values. All questions go in one request, so batching is free.
 
-### TypeSafe (recommended judge)
+### TypeSafe Jev
 
 The `typesafe` provider (TypeSafe Jev) is eval-only and gives calibrated probabilities, with all questions in one request:
 
@@ -392,6 +392,24 @@ nodes:
 defaults:
   eval: typesafe/jev-latest
 ```
+
+### Microsoft-Decision on Microsoft Foundry
+
+A `microsoft-foundry` node whose `model` is a [Microsoft-Decision](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision) deployment (for example `Decision-1.1`, model `Microsoft-Decision-1.1`) answers eval with the same question types and measured probabilities. It uses the node's usual Azure auth (`az` CLI or API key):
+
+```yaml
+nodes:
+  microsoft-foundry/Decision-1.1:
+    provider: microsoft-foundry
+    model: Decision-1.1
+    endpoint: https://<resource>.services.ai.azure.com
+    auth: { azure_cli: true }
+    capabilities: [eval]
+defaults:
+  eval: microsoft-foundry/Decision-1.1
+```
+
+Images work as they do on Jev. Box questions and `--long-context` are TypeSafe-only and are rejected before anything is sent.
 
 From Rust:
 
@@ -422,7 +440,7 @@ let response = client
 let mug = response.answers["mug"].as_box().unwrap(); // top/bottom/left/right, 0..1
 ```
 
-TypeSafe calls images and box questions "Dreamer-ready" (the format can still change). Chat judges accept images too but not box questions.
+TypeSafe calls images and box questions "Dreamer-ready" (the format can still change). Microsoft-Decision nodes accept images but not box questions.
 
 See `examples/eval.rs` for the other question types.
 
@@ -526,6 +544,43 @@ This switches the node's auth to `keychain: true`, so the key never touches the 
 ### Local project config
 
 Create `.ailloy.yaml` in your project root to override or add nodes for that project. Local config is used instead of global config (nodes and defaults merge; consents are global-only).
+
+### Failover
+
+Give a capability a fallback order, and a request moves to the next node when
+the current one is out of credits, refuses the credentials (or its key is
+missing), is rate limited or unavailable after retries, can't be reached, or
+can't serve that request (a box question on Microsoft-Decision, say). A
+malformed request is not retried elsewhere, since every node would refuse it.
+
+```yaml
+defaults:
+  eval: typesafe/jev-latest
+fallbacks:
+  eval: [microsoft-foundry/Decision-1.1]
+```
+
+```bash
+ailloy ai config set fallbacks.eval microsoft-foundry/Decision-1.1   # comma-separate several
+```
+
+- Works for chat, image, video and eval through `Client::for_capability` (and
+  `Client::from_config` for chat), and for `ailloy eval` without `--node`. An
+  explicitly chosen node (`Client::with_node`, `--node`) never fails over.
+- **Embeddings never fail over**: vectors from different models don't mix.
+- A node out of credits or refusing the credentials is skipped for the rest of
+  the client's life; rate limits and outages are retried on the next request.
+- Streaming chat fails over only before the stream starts. Video job handles
+  (`create_video_job` and friends) stay on the default node, since a job id
+  belongs to the node that made it; `generate_video*` fails over.
+- You hear about it: `Client::on_failover(|notice| ...)` (otherwise a
+  `tracing` warning), `Client::served_node()` says who answered, and the CLI
+  prints `failover: ... used ...` on stderr. When every node fails, the error
+  names each node's reason and keeps the last one's `ErrorKind`.
+- `fallbacks` is its own key so tools on older ailloy versions sharing this
+  file keep reading it (they ignore it; saving config from one drops it).
+- Thresholds tuned on one decision model don't carry over exactly to another;
+  check your gates against the fallback too.
 
 ### Per-node default parameters
 

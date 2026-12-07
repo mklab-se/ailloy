@@ -1,3 +1,87 @@
+# Migrating from ailloy 3.x to 4.0
+
+4.0 removes the chat emulation of `eval`. Only decision models answer eval
+now: TypeSafe Jev (`typesafe` nodes) and Microsoft-Decision on Microsoft
+Foundry (`microsoft-foundry` nodes whose `model` is a Microsoft-Decision
+deployment). Tools that never use eval only need a version bump.
+
+## 1. Bump the requirement
+
+```toml
+ailloy = { version = "4.0", default-features = false, features = ["config-tui"] }
+```
+
+## 2. Chat nodes no longer answer eval
+
+In 3.x any chat node (OpenAI, Anthropic, Azure OpenAI, Foundry chat, Vertex,
+Ollama) could answer eval with one structured-output chat call per question.
+In 4.0 that path is gone, and an eval request to such a node fails with
+`ClientError::Unsupported` ("eval needs a decision model").
+`ProviderKind::supports_task("eval")` is true only for `TypeSafe` and
+`MicrosoftFoundry`.
+
+To migrate, deploy a decision model and point eval at it:
+
+```yaml
+nodes:
+  typesafe/jev-latest:
+    provider: typesafe
+    model: jev-latest
+    auth: { env: TYPESAFE_API_KEY }
+    capabilities: [eval]
+  # or Microsoft-Decision on Microsoft Foundry:
+  microsoft-foundry/Decision-1.1:
+    provider: microsoft-foundry
+    model: Decision-1.1
+    endpoint: https://<resource>.services.ai.azure.com
+    auth: { azure_cli: true }
+    capabilities: [eval]
+defaults:
+  eval: typesafe/jev-latest
+```
+
+Microsoft-Decision supports the same question types except box questions, and
+has no long-context switch; both are rejected before anything is sent.
+
+## 3. `defaults.eval` is required
+
+`Config::default_eval_node()` (and so `Client::for_capability("eval")` and
+`ailloy eval` without `--node`) no longer falls back to the default chat node.
+With `defaults.eval` unset it returns an error that says to add a TypeSafe or
+Microsoft-Decision node with `ailloy ai config`. `--node` still overrides.
+Scripts that relied on the fallback now exit 2; set `defaults.eval` or pass
+`--node`.
+
+## 4. `Config` has a `fallbacks` field
+
+Failover lives in a new `fallbacks:` map in the config (see the README's
+Failover section). Code that builds `Config` with a struct literal adds
+`fallbacks: BTreeMap::new()`, or starts from `Config::default()`.
+
+## 5. Decision-model errors are `ProviderError`s
+
+TypeSafe and Microsoft-Decision HTTP errors used to be `ClientError::Api`; they
+are now `ProviderError`s classified from the response body. Match on
+`ailloy::error_kind(&err)` instead of downcasting. Questions Microsoft-Decision
+can't answer (box, long context) fail with `ClientError::Unsupported`.
+
+## 4. Custom providers
+
+`Provider::evaluate()` and `Provider::evaluate_with()` now default to
+`ClientError::Unsupported` instead of chat emulation. A custom provider that
+relied on the old default compiles unchanged but no longer answers eval:
+override `evaluate_with` (and `evaluate`) if it should.
+
+## 5. Self-reported answers
+
+`Calibration::SelfReported` and `EvalResponse::rationale` are still in the
+public API, so code that matches on them compiles, but no built-in backend
+produces them any more: every answer is `Calibration::Measured` and
+`rationale` is empty, so `ailloy eval` output no longer shows rationale lines
+or `(model, self-reported)`.
+
+---
+
 # Migrating from ailloy 2.x to 3.0
 
 This section is for maintainers of Rust tools that depend on `ailloy`. 3.0 adds

@@ -1,8 +1,9 @@
 //! Typed evaluation with ailloy: one batch with all three question types,
 //! gated on confidence.
 //!
-//! Uses `defaults.eval` from your ailloy config (a TypeSafe node gives
-//! calibrated probabilities), falling back to your default chat node.
+//! Uses `defaults.eval` from your ailloy config, which must point at a
+//! decision model: a TypeSafe (Jev) node, or a Microsoft Foundry node on a
+//! Microsoft-Decision deployment.
 //!
 //! Run: cargo run --example eval
 

@@ -33,7 +33,6 @@ pub mod conversation;
 pub mod discover;
 pub mod error;
 pub mod eval;
-mod eval_chat;
 pub mod foundry;
 pub mod local_agent;
 mod mai_images;
@@ -52,7 +51,7 @@ pub mod vertex;
 mod video_jobs;
 
 // Re-export commonly used types at the crate root.
-pub use client::{Client, Provider};
+pub use client::{Client, FailedNode, FailoverHook, FailoverNotice, Provider};
 pub use config::{AiNode, Auth, Capability, EmbeddingMetadata};
 pub use conversation::{ChatHistory, Conversation, InMemoryHistory};
 pub use error::{ClientError, ErrorKind, ProviderError, error_kind};

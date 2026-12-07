@@ -124,8 +124,9 @@ Generate embeddings from text using the default (or specified) embedding node.
 ailloy eval [INPUT] (--yes-no Q | --choice Q | --score Q | --box WHAT | --questions FILE) [OPTIONS]
 ```
 
-Ask typed questions about the input with an AI judge. Built for scripts and
-integration tests. Exactly one of `--yes-no`, `--choice`, `--score`, `--box`
+Ask typed questions about the input with a decision model (TypeSafe Jev, or
+Microsoft-Decision on Microsoft Foundry; chat models do not answer eval).
+Built for scripts and integration tests. Exactly one of `--yes-no`, `--choice`, `--score`, `--box`
 or `--questions` is required. Input comes from the positional argument,
 `--file`, stdin, or `--attach` images (text is optional when an image is
 attached).
@@ -143,14 +144,14 @@ attached).
 | `--level <TEXT>` | A score level, lowest first (repeatable, 2-10) |
 | `--min <F>` | Fail when the score is below this |
 | `--max <F>` | Fail when the score is above this |
-| `--box <WHAT>` | Find where something is in an attached image; answers with a bounding box (TypeSafe Jev 1.14+) |
+| `--box <WHAT>` | Find where something is in an attached image; answers with a bounding box (TypeSafe Jev 1.14+ only) |
 | `--questions <FILE>` | Read several questions from a file (YAML or JSON; output follows the file's order) |
 | `--attach <FILE>` | Attach a PNG or JPEG image (repeatable). One image is `image` in the state, several are `images` |
 | `--long-context` | Raise TypeSafe's context limits from 64k/32k to 262k tokens (slower, less accurate; TypeSafe nodes only) |
 | `--min-confidence <F>` | Exit 4 when an answer's confidence is below this (0.0-1.0) |
 | `-f, --file <FILE>` | Read the input to evaluate from a file |
 | `--context <TEXT>` | Extra context for the judge (what produced the input, expectations) |
-| `-n, --node <ID>` | Judge node (defaults to `defaults.eval`, then the default chat node) |
+| `-n, --node <ID>` | Judge node (defaults to `defaults.eval`) |
 | `--json` | Print the answers as JSON |
 
 ```bash
@@ -185,11 +186,12 @@ e.g. "Is the dog in `image` wearing a collar?".
   must be 280 to 1568 px and each file at most 16 MiB; TypeSafe never resizes,
   so ailloy rejects images outside the limits with the fix. Images work on Jev
   1.13 and newer.
-- **Chat nodes** get the images attached to every per-question call (the model
-  needs vision input).
+- **Microsoft-Decision nodes** send the images as they are, with no opt-in
+  header; TypeSafe's size limits do not apply.
 - **`--box`** (and `box:` in a questions file) returns `top`, `bottom`, `left`,
   `right` as fractions of the image's height and width, plus a confidence. It
-  needs an image and a TypeSafe node on Jev 1.14 or newer; chat nodes refuse it.
+  needs an image and a TypeSafe node on Jev 1.14 or newer; Microsoft-Decision
+  nodes reject it before sending.
   A box always passes its gate; use `--min-confidence` to flag shaky ones.
 
 TypeSafe labels images and box questions "Dreamer-ready": fine for prototypes,
@@ -204,7 +206,8 @@ PASS  box  top 0.47  bottom 0.51  left 0.48  right 0.52  confidence 0.96  (jev-1
 `--long-context` (or the node default `eval.long_context: "true"`) raises
 TypeSafe's per-request and per-question limits to 262k tokens. It costs the
 same per token but is slower and less accurate, so use it only for documents
-that do not fit the default 64k/32k. Chat nodes ignore it.
+that do not fit the default 64k/32k. TypeSafe nodes only: Microsoft-Decision
+nodes reject it before sending.
 
 #### Questions file
 
@@ -243,7 +246,6 @@ PASS  choice  billing  p=0.88  confidence 0.81  (jev-1.13.0)
 FAIL  score  1.05 of 0..2 (Frustrated)  confidence 0.92  (jev-1.13.0)
 ```
 
-Chat judges show `(model, self-reported)` and print rationale lines.
 Answers below the confidence floor are labelled `UNSURE`. A question the judge
 did not answer shows `FAIL  no answer returned for question '<id>'`.
 
@@ -264,8 +266,7 @@ did not answer shows `FAIL  no answer returned for question '<id>'`.
 ```
 
 Each answer has `type`, the answer fields, `confidence`, `normalized_score`
-(score only), `pass`, `outcome` (`pass`, `fail` or `unsure`) and `rationale`
-(chat judges only). A missing answer is
+(score only), `pass` and `outcome` (`pass`, `fail` or `unsure`). A missing answer is
 `{"pass": false, "outcome": "fail", "error": "no answer returned"}`.
 
 #### Exit codes
@@ -280,10 +281,12 @@ Each answer has `type`, the answer fields, `confidence`, `normalized_score`
 
 #### Judge nodes
 
-`--node`, else `defaults.eval`, else the default chat node. Chat nodes emulate
-eval with one structured-output call per question (at most 4 at once) and
-their answers are self-reported. A TypeSafe node gives calibrated
-probabilities and takes all questions in one request:
+`--node`, else `defaults.eval`, failing over along `fallbacks.eval` (see
+Failover under Configuration); with neither, eval fails with a config error
+(there is no fallback to a chat node). An explicit `--node` never fails over. Two kinds of node answer eval, both
+with calibrated probabilities and all questions in one request:
+
+- **TypeSafe** (`typesafe`, Jev):
 
 ```bash
 export TYPESAFE_API_KEY=...
@@ -301,12 +304,27 @@ defaults:
   eval: typesafe/jev-latest
 ```
 
+- **Microsoft-Decision** (`microsoft-foundry` with a Microsoft-Decision
+  deployment, e.g. `Decision-1.1` for model `Microsoft-Decision-1.1`), called at
+  `{endpoint}/providers/microsoft/v1/systemone` with the node's usual Azure
+  auth (`az` CLI token or API key). No box questions, no long context:
+
+```yaml
+nodes:
+  microsoft-foundry/Decision-1.1:
+    provider: microsoft-foundry
+    model: Decision-1.1
+    endpoint: https://<resource>.services.ai.azure.com
+    auth: { azure_cli: true }
+    capabilities: [eval]
+defaults:
+  eval: microsoft-foundry/Decision-1.1
+```
+
 **Threshold guidance.** Answers vary slightly between runs. Jev is mostly
 identical run to run (TypeSafe's cookbook measured a std dev of 0 to about
-0.008); chat models varied by 0.01 to 0.12 in our measurement. Keep gates away
-from typical values. Batching is free on TypeSafe nodes; on chat nodes each
-question is its own call, so large documents with many questions belong on a
-TypeSafe node. In the config dashboard the node table has a `Q` column for
+0.008). Keep gates away from typical values. Batching is free: all questions
+go in one request. In the config dashboard the node table has a `Q` column for
 the eval capability.
 
 ### AI Management
@@ -472,6 +490,20 @@ defaults:
 consents:
   azure-cli: true
 ```
+
+### Failover
+
+`fallbacks.<capability>` lists nodes tried in order when the default node is out
+of credits, refuses credentials (or has no key), is rate limited or unavailable
+after retries, is unreachable, or can't serve the request (box or long context
+on Microsoft-Decision). Malformed requests are not retried elsewhere. Never for
+`embedding`. Set with `ailloy ai config set fallbacks.eval a,b`; `ailloy ai
+status` shows the order under each default (`then: ...`). Nodes out of credits
+or refusing credentials are skipped for the rest of the run. The CLI prints
+`failover: <node> (<reason>) failed; used <node>` on stderr (not with `-q`),
+and the cost line prices the node that answered. Library: `Client::for_capability`
+fails over; `Client::with_node` never does; `Client::on_failover` and
+`Client::served_node` report it.
 
 ### Per-node default parameters
 

@@ -223,6 +223,22 @@ impl Client {
     pub fn provider_name(&self) -> &str {
         self.inner.provider_name()
     }
+
+    /// Get told when a request is answered by a fallback node; see
+    /// [`crate::Client::on_failover`].
+    pub fn on_failover(
+        mut self,
+        hook: impl Fn(&crate::FailoverNotice) + Send + Sync + 'static,
+    ) -> Self {
+        self.inner = self.inner.on_failover(hook);
+        self
+    }
+
+    /// The config node that answered the last request; see
+    /// [`crate::Client::served_node`].
+    pub fn served_node(&self) -> Option<(&str, &crate::config::AiNode)> {
+        self.inner.served_node()
+    }
 }
 
 /// An iterator-based stream for blocking mode.

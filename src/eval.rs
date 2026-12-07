@@ -1,9 +1,10 @@
 //! Typed evaluation: yes/no, choice, score and box questions over a state.
 //!
 //! The question types mirror TypeSafe's System One primitives (Noul, Choice,
-//! Score, Box). TypeSafe nodes answer them natively with calibrated
-//! probabilities; chat nodes answer yes/no, choice and score through
-//! structured output with self-reported probabilities (see [`Calibration`]).
+//! Score, Box). Decision models answer them natively with calibrated
+//! probabilities: TypeSafe nodes (Jev) and Microsoft Foundry nodes on a
+//! Microsoft-Decision deployment (no box questions, no long context).
+//! Chat models do not answer eval.
 //!
 //! Images ([`EvalImage`]) and long context travel in [`EvalOptions`]. An
 //! image is placed in the request by writing its reference string wherever it
@@ -57,7 +58,7 @@ pub enum Question {
     },
     /// Where something is in an image: answered with a [`BoundingBox`].
     /// Needs an image in [`EvalOptions`] and a TypeSafe node on Jev 1.14 or
-    /// newer; chat nodes refuse it.
+    /// newer; Microsoft-Decision nodes refuse it.
     Box { instructions: Value },
 }
 
@@ -291,9 +292,11 @@ impl Answer {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Calibration {
-    /// Calibrated probabilities from a judgment model (TypeSafe Jev).
+    /// Calibrated probabilities from a decision model (TypeSafe Jev or
+    /// Microsoft-Decision).
     Measured,
-    /// Probabilities stated by a chat model; not calibrated.
+    /// Probabilities stated by the model itself; not calibrated. No built-in
+    /// backend produces this any more (kept for API compatibility).
     SelfReported,
 }
 
@@ -305,7 +308,8 @@ pub struct EvalResponse {
     pub model: String,
     pub usage: Option<Usage>,
     pub calibration: Calibration,
-    /// Per-question rationale; filled by chat backends, empty for TypeSafe.
+    /// Per-question rationale. No built-in backend fills it any more (kept
+    /// for API compatibility).
     pub rationale: BTreeMap<String, String>,
 }
 
@@ -458,7 +462,8 @@ pub struct EvalOptions {
     pub images: Vec<EvalImage>,
     /// Raise TypeSafe's context limits to 262k tokens (slower and less
     /// accurate; only for requests that need it). `None` uses the node's
-    /// `eval.long_context` default, else off. Ignored by chat nodes.
+    /// `eval.long_context` default, else off. TypeSafe only: Microsoft-Decision
+    /// nodes reject `true`.
     pub long_context: Option<bool>,
 }
 
