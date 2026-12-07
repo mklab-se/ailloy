@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <strong>ailloy 3</strong> is here: typed evaluation (yes/no, choice and score questions with
-  probabilities) and the TypeSafe provider.<br>
+  <strong>ailloy 4</strong> is here: Microsoft-Decision for eval, and failover to the next
+  node when one runs out of credits.<br>
   <a href="CHANGELOG.md"><strong>What's new</strong></a>
 </p>
 
@@ -77,7 +77,7 @@ Add Ailloy to your project without CLI dependencies:
 
 ```toml
 [dependencies]
-ailloy = { version = "3.0", default-features = false }
+ailloy = { version = "4.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 anyhow = "1"
 ```
@@ -675,19 +675,19 @@ Ailloy uses feature flags to keep the library lean:
 Library users should disable default features. To get the interactive config dashboard without the full CLI:
 
 ```toml
-ailloy = { version = "3.0", default-features = false, features = ["config-tui"] }
+ailloy = { version = "4.0", default-features = false, features = ["config-tui"] }
 ```
 
 For a pure library with no TUI deps:
 
 ```toml
-ailloy = { version = "3.0", default-features = false }
+ailloy = { version = "4.0", default-features = false }
 ```
 
 Add `keychain` to either of the above to read `auth: keychain` nodes without the CLI:
 
 ```toml
-ailloy = { version = "3.0", default-features = false, features = ["keychain"] }
+ailloy = { version = "4.0", default-features = false, features = ["keychain"] }
 ```
 
 ## Development

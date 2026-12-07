@@ -1,6 +1,6 @@
 # Migrating from ailloy 3.x to 4.0
 
-4.0 removes the chat emulation of `eval`. Only decision models answer eval
+4.0 removes the chat emulation of `eval` and adds failover. Only decision models answer eval
 now: TypeSafe Jev (`typesafe` nodes) and Microsoft-Decision on Microsoft
 Foundry (`microsoft-foundry` nodes whose `model` is a Microsoft-Decision
 deployment). Tools that never use eval only need a version bump.
@@ -10,6 +10,8 @@ deployment). Tools that never use eval only need a version bump.
 ```toml
 ailloy = { version = "4.0", default-features = false, features = ["config-tui"] }
 ```
+
+4.0 needs Rust 1.89 or newer (3.x needed 1.88).
 
 ## 2. Chat nodes no longer answer eval
 

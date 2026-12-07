@@ -217,7 +217,7 @@ updates the Homebrew tap (`mklab-se/homebrew-tap`), and publishes to crates.io.
 
 ## Code Style
 
-- Edition 2024, MSRV 1.88
+- Edition 2024, MSRV 1.89
 - `cargo clippy` with `-D warnings` (zero warnings policy)
 - `cargo fmt` enforced in CI
 - Building from source on Windows needs NASM and CMake on `PATH`: `aws-lc-rs` (reqwest's TLS crypto
