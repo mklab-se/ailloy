@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.1] - 2026-12-15
+
+### Fixed
+
+- Moving a node away from the OS keychain (`ailloy ai config edit` or `add --force`) says that its
+  API key is still there, and moving it back says that the stored key is used again
+- Nodes whose local agent has a path of its own, like `/opt/claude`, can be edited. `--binary` takes
+  such a path too, for `claude`, `codex` and `copilot`, also with `.exe` or `.cmd` on Windows
+- `ailloy ai config add` and `edit` refuse a `--set` parameter that has no effect on the node,
+  instead of storing it, and list the ones that do
+- `ailloy ai config discover` skips an Azure resource it cannot list and shows the others
+- The config file is replaced in one step, so a crash while saving no longer damages it
+
 ## [5.0.0] - 2026-12-15
 
 ### Breaking changes
