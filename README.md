@@ -325,7 +325,7 @@ ailloy ai config add azure-openai      # can find your deployments with the Azur
 ailloy ai config discover
 
 # Change and remove
-ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+ailloy ai config edit fast --deployment gpt-6.1-sol --set chat.max_tokens=2000
 ailloy ai config edit fast             # walks every field, Enter keeps a value
 ailloy ai config remove fast
 ```

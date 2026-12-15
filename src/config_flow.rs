@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use colored::Colorize;
 
-use crate::azure_discover;
+use crate::azure_discover::{self, AzCognitiveAccount, AzDeployment};
 use crate::client::Client;
 use crate::config::{
     ALL_CAPABILITY_KEYS, AiNode, Auth, Capability, Config, ProviderKind, consent_keys,
@@ -289,6 +289,8 @@ async fn add<R: LineSource, W: Write>(
             join(&PROVIDER_ORDER)
         ),
     };
+    let possible = provider.supported_capabilities();
+    check_parameters_fit(&opts.node_defaults, &provider, &possible)?;
     let mut draft = NodeDraft {
         model: opts.model.clone(),
         endpoint: opts.endpoint.clone(),
@@ -352,6 +354,7 @@ async fn add<R: LineSource, W: Write>(
     }
 
     let (id, mut node) = draft.build()?;
+    check_parameters_fit(&opts.node_defaults, &node.provider, &node.capabilities)?;
     for (key, value) in &opts.node_defaults {
         node.node_defaults
             .get_or_insert_default()
@@ -360,7 +363,9 @@ async fn add<R: LineSource, W: Write>(
     // Work on a copy, so that an error leaves the caller's config as it was.
     let mut next = config.clone();
     let mut cleared = Vec::new();
+    let mut old_auth = None;
     if let Some(old) = config.nodes.get(&id) {
+        old_auth = old.auth.clone();
         node_actions::replace_node(&mut next, &id, &id, node.clone())?;
         cleared = node_actions::drop_lost_capabilities(&mut next, &id, &old.capabilities);
     }
@@ -398,6 +403,9 @@ async fn add<R: LineSource, W: Write>(
     )))?;
     say_defaults(&became_default, &id, p)?;
     say_cleared(&cleared, prefix, p)?;
+    if !matches!(node.auth, Some(Auth::Keychain(_))) {
+        say_key_left(&id, old_auth.as_ref(), p)?;
+    }
     say_local_config(p, store)?;
     // The test command talks to the default chat node of the config that applies here.
     if config.defaults.get("chat") == Some(&id) && store.local_config().is_none() {
@@ -465,10 +473,12 @@ fn ask_binary<R: LineSource, W: Write>(
     current: Option<&str>,
     p: &mut Prompter<R, W>,
 ) -> Result<String> {
-    let names: Vec<String> = LOCAL_AGENT_BINARIES.iter().map(|b| b.to_string()).collect();
-    let current = LOCAL_AGENT_BINARIES
-        .iter()
-        .position(|b| Some(*b) == current);
+    let mut names: Vec<String> = LOCAL_AGENT_BINARIES.iter().map(|b| b.to_string()).collect();
+    // One at a path of its own can be kept.
+    if let Some(own) = current.filter(|c| !LOCAL_AGENT_BINARIES.contains(c)) {
+        names.push(own.to_string());
+    }
+    let current = names.iter().position(|b| Some(b.as_str()) == current);
     Ok(names[p.choose(Field::Binary.label(), &names, current)?].clone())
 }
 
@@ -570,6 +580,35 @@ fn check_parameter(key: &str, value: &str) -> Result<()> {
         anyhow!("unknown parameter '{key}'. Valid: {}", join(&known))
     })?;
     params::validate_value(def, value).map_err(|e| anyhow!(e))
+}
+
+/// Fail when a given parameter would have no effect on a node like this.
+fn check_parameters_fit(
+    given: &[(String, String)],
+    provider: &ProviderKind,
+    capabilities: &[Capability],
+) -> Result<()> {
+    let keys = |caps: &[Capability]| -> Vec<&str> {
+        let defs = params::params_for(provider, caps);
+        defs.iter().map(|d| d.key).collect()
+    };
+    for (key, _) in given {
+        if !keys(&provider.supported_capabilities()).contains(&key.as_str()) {
+            bail!(
+                "{provider} nodes have no '{key}' parameter. Valid: {}",
+                join(&keys(capabilities))
+            );
+        }
+        if !keys(capabilities).contains(&key.as_str()) {
+            bail!(
+                "'{key}' has no effect on a node set up for {}. Valid: {}. If the model can do \
+                 more, list all it can do with --capability",
+                join(capabilities),
+                join(&keys(capabilities))
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Make `id` the default for every capability in `wanted`, noting them in `became_default`.
@@ -689,10 +728,15 @@ fn edit<R: LineSource, W: Write>(
             (draft.auth, &base.auth),
             (Some(AuthChoice::ApiKey), Some(Auth::ApiKey(_)))
         );
+    let mut stored_key_used = false;
     if switching_to_key && draft.key.is_none() {
         let known = match &base.auth {
             Some(Auth::ApiKey(key)) => Some(key.clone()),
-            _ => store.key(&old_id)?,
+            _ => {
+                let stored = store.key(&old_id)?;
+                stored_key_used = stored.is_some();
+                stored
+            }
         };
         draft.key = match known {
             Some(key) => Some(key),
@@ -705,6 +749,7 @@ fn edit<R: LineSource, W: Write>(
     }
 
     let (derived_id, mut node) = draft.build_onto(&base)?;
+    check_parameters_fit(&opts.node_defaults, &node.provider, &node.capabilities)?;
     // Only an id that came from the model, deployment or agent follows it.
     let id = if node_id(&base) == old_id {
         derived_id
@@ -754,6 +799,15 @@ fn edit<R: LineSource, W: Write>(
     p.say(done(format_args!("Updated {id}")))?;
     say_defaults(&became_default, &id, p)?;
     say_cleared(&cleared, prefix, p)?;
+    if stored_key_used {
+        p.say(format_args!(
+            "  Uses the API key that was already in the OS keychain. \
+             To replace it: {prefix} set-key {id}"
+        ))?;
+    }
+    if !in_keychain {
+        say_key_left(&old_id, base.auth.as_ref(), p)?;
+    }
     if key_missing {
         p.say(format_args!(
             "  No API key in the keychain for it yet. Store one: {prefix} set-key {id}"
@@ -810,6 +864,21 @@ fn ask_changes<R: LineSource, W: Write>(
     Ok(())
 }
 
+/// A node that no longer needs its API key leaves it in the keychain. Say so, as it is easily
+/// forgotten there.
+fn say_key_left<R: LineSource, W: Write>(
+    id: &str,
+    old_auth: Option<&Auth>,
+    p: &mut Prompter<R, W>,
+) -> Result<()> {
+    if matches!(old_auth, Some(Auth::Keychain(_))) {
+        p.say(format_args!(
+            "  Its API key is still in the OS keychain (service 'ailloy', account '{id}')."
+        ))?;
+    }
+    Ok(())
+}
+
 fn say_cleared<R: LineSource, W: Write>(
     cleared: &[String],
     prefix: &str,
@@ -852,11 +921,7 @@ pub(crate) fn remove_node_with<R: LineSource, W: Write>(
     *config = next;
     p.say(done(format_args!("Removed {id}")))?;
     say_cleared(&cleared, prefix, p)?;
-    if matches!(node.auth, Some(Auth::Keychain(_))) {
-        p.say(format_args!(
-            "  Its API key is still in the OS keychain (service 'ailloy', account '{id}')."
-        ))?;
-    }
+    say_key_left(&id, node.auth.as_ref(), p)?;
     say_local_config(p, store)?;
     Ok(true)
 }
@@ -1090,8 +1155,26 @@ async fn azure_deployments<R: LineSource, W: Write>(
         }
     }
 
+    let list = |group: String, name: String| async move {
+        azure_discover::list_deployments_in(subscription, &group, &name).await
+    };
+    deployments_on(&resources, list, p).await
+}
+
+/// The deployments on `resources`. One that cannot be listed is named and skipped, and only an
+/// error when there is nothing else. `list` gets the resource group and the resource's name.
+async fn deployments_on<F, Fut, R: LineSource, W: Write>(
+    resources: &[(&ProviderKind, AzCognitiveAccount)],
+    list: F,
+    p: &mut Prompter<R, W>,
+) -> Result<Vec<Found>>
+where
+    F: Fn(String, String) -> Fut,
+    Fut: Future<Output = Result<Vec<AzDeployment>>> + Send,
+{
     let mut found = Vec::new();
-    for (kind, resource) in &resources {
+    let mut failed = 0;
+    for (kind, resource) in resources {
         p.say(format_args!("Listing deployments on {}...", resource.name))?;
         let Some(group) = resource.resource_group.as_deref() else {
             p.say(format_args!(
@@ -1100,9 +1183,7 @@ async fn azure_deployments<R: LineSource, W: Write>(
             ))?;
             continue;
         };
-        for deployment in
-            azure_discover::list_deployments_in(subscription, group, &resource.name).await?
-        {
+        let to_found = |deployment: AzDeployment| {
             let (id, node) = azure_discover::node_for_deployment(kind, resource, &deployment)?;
             let model = deployment.model_name();
             let source = if model == deployment.name {
@@ -1110,8 +1191,22 @@ async fn azure_deployments<R: LineSource, W: Write>(
             } else {
                 format!("{model} on {}", resource.name)
             };
-            found.push(Found { id, node, source });
+            Ok(Found { id, node, source })
+        };
+        let listed = list(group.to_string(), resource.name.clone())
+            .await
+            .and_then(|all| all.into_iter().map(to_found).collect::<Result<Vec<_>>>());
+        match listed {
+            Ok(listed) => found.extend(listed),
+            Err(e) if resources.len() == 1 => return Err(e),
+            Err(e) => {
+                p.say(format_args!("  Skipped {}: {e:#}", resource.name))?;
+                failed += 1;
+            }
         }
+    }
+    if failed == resources.len() {
+        bail!("could not list the deployments of any of the {failed} resources");
     }
     Ok(found)
 }
@@ -2143,6 +2238,156 @@ mod tests {
         assert!(err.contains("ailloy ai config list"), "{err}");
     }
 
+    // --- leftover keychain keys ---------------------------------------------
+
+    #[tokio::test]
+    async fn leaving_the_keychain_says_the_key_is_still_there() {
+        let (mut config, mut store) = with_stored_key();
+        let opts = EditNodeOptions {
+            model: Some("gpt-y".into()),
+            auth: Some(AuthChoice::Env),
+            ..Default::default()
+        };
+        let mut p = Prompter::non_interactive();
+        edit(&mut config, opts, &mut p, &mut store).await.unwrap();
+        let said = p.output();
+        assert!(
+            said.contains("still in the OS keychain") && said.contains("account 'openai/gpt-x'"),
+            "{said}"
+        );
+
+        let (mut config, mut store) = with_stored_key();
+        let opts = AddNodeOptions {
+            force: true,
+            auth: Some(AuthChoice::Env),
+            ..add_options(ProviderKind::OpenAi, "gpt-x")
+        };
+        let mut p = Prompter::non_interactive();
+        add_node_with(&mut config, opts, &mut p, &mut store)
+            .await
+            .unwrap();
+        assert!(
+            p.output().contains("still in the OS keychain"),
+            "{}",
+            p.output()
+        );
+    }
+
+    #[tokio::test]
+    async fn going_back_to_the_keychain_says_which_key_is_used() {
+        let (mut config, mut store) = (config_with_openai(), MemoryStore::default());
+        store.keys.insert("openai/gpt-x".into(), "sk-old".into());
+        let opts = EditNodeOptions {
+            auth: Some(AuthChoice::Keychain),
+            ..Default::default()
+        };
+        let mut p = Prompter::non_interactive();
+        edit(&mut config, opts, &mut p, &mut store).await.unwrap();
+        let said = p.output();
+        assert!(said.contains("Uses the API key that was already"), "{said}");
+        assert!(said.contains("set-key openai/gpt-x"), "{said}");
+
+        // Nothing to say about a key that was just given.
+        let (mut config, mut store) = with_stored_key();
+        let opts = EditNodeOptions {
+            key: Some("sk-new".into()),
+            ..Default::default()
+        };
+        let mut p = Prompter::non_interactive();
+        edit(&mut config, opts, &mut p, &mut store).await.unwrap();
+        assert!(!p.output().contains("API key"), "{}", p.output());
+    }
+
+    // --- agents at a path of their own --------------------------------------
+
+    fn config_with_agent(binary: &str) -> Config {
+        let mut node = AiNode::new(ProviderKind::LocalAgent);
+        node.binary = Some(binary.into());
+        node.alias = Some("fast".into());
+        node.capabilities = vec![Capability::Chat];
+        let mut config = Config::default();
+        config.nodes.insert("local-agent/mine".into(), node);
+        config
+    }
+
+    #[tokio::test]
+    async fn a_node_with_its_own_agent_path_can_be_edited() {
+        for binary in ["/opt/claude", "/opt/some-agent"] {
+            let mut config = config_with_agent(binary);
+            let opts = EditNodeOptions {
+                alias: Some("local".into()),
+                ..Default::default()
+            };
+            let mut p = Prompter::non_interactive();
+            edit(&mut config, opts, &mut p, &mut MemoryStore::default())
+                .await
+                .unwrap();
+            let node = &config.nodes["local-agent/mine"];
+            assert_eq!(node.alias.as_deref(), Some("local"));
+            assert_eq!(node.binary.as_deref(), Some(binary));
+
+            // Guided, Enter keeps the path too.
+            let mut p = Prompter::scripted("\n\n\n\n");
+            edit_node_with(
+                &mut config,
+                "local",
+                EditNodeOptions::default(),
+                &mut p,
+                &mut MemoryStore::default(),
+            )
+            .await
+            .unwrap()
+            .expect("not cancelled");
+            let node = &config.nodes["local-agent/mine"];
+            assert_eq!(node.binary.as_deref(), Some(binary), "{}", p.output());
+        }
+    }
+
+    // --- parameters that fit the node ---------------------------------------
+
+    #[tokio::test]
+    async fn a_parameter_the_node_cannot_use_is_refused() {
+        let image = || vec![("image.quality".to_string(), "high".to_string())];
+        // Not one of its capabilities.
+        let (mut config, mut store) = (config_with_openai(), MemoryStore::default());
+        let opts = EditNodeOptions {
+            node_defaults: image(),
+            ..Default::default()
+        };
+        let mut p = Prompter::non_interactive();
+        let err = edit(&mut config, opts, &mut p, &mut store)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("image.quality") && err.contains("--capability"),
+            "{err}"
+        );
+        assert!(err.contains("chat.temperature"), "{err}");
+        unchanged(&config, &store);
+
+        // Nothing the provider has.
+        let mut opts = add_options(ProviderKind::Anthropic, "claude-x");
+        opts.node_defaults = image();
+        let err = add_node_with(&mut config, opts, &mut p, &mut store)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("anthropic nodes have no 'image.quality'"),
+            "{err}"
+        );
+        unchanged(&config, &store);
+
+        // Fine together with the capability it needs.
+        let opts = EditNodeOptions {
+            node_defaults: image(),
+            capabilities: vec![Capability::Chat, Capability::Image],
+            ..Default::default()
+        };
+        edit(&mut config, opts, &mut p, &mut store).await.unwrap();
+    }
+
     // --- remove and default -------------------------------------------------
 
     #[test]
@@ -2261,6 +2506,43 @@ mod tests {
     }
 
     // --- discover -----------------------------------------------------------
+
+    fn resource(name: &str) -> AzCognitiveAccount {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "resourceGroup": "rg",
+            "properties": {"endpoint": format!("https://{name}.cognitiveservices.azure.com/")}
+        }))
+        .unwrap()
+    }
+
+    /// Lists one deployment, named after the resource, except on resources called `broken`.
+    async fn list_unless_broken(_group: String, name: String) -> Result<Vec<AzDeployment>> {
+        if name.starts_with("broken") {
+            bail!("no access to {name}");
+        }
+        let deployment = serde_json::json!([{"name": format!("gpt-{name}"), "properties": null}]);
+        Ok(serde_json::from_value(deployment)?)
+    }
+
+    #[tokio::test]
+    async fn one_failing_azure_resource_does_not_hide_the_others() {
+        let kind = ProviderKind::MicrosoftFoundry;
+        let mut p = Prompter::non_interactive();
+        let resources = [(&kind, resource("broken")), (&kind, resource("good"))];
+        let found = deployments_on(&resources, list_unless_broken, &mut p)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "microsoft-foundry/gpt-good");
+        assert!(p.output().contains("no access to broken"), "{}", p.output());
+
+        // But when none of them works, that is an error.
+        let failing = [(&kind, resource("broken")), (&kind, resource("broken2"))];
+        for resources in [&failing[..1], &failing[..]] {
+            let err = deployments_on(resources, list_unless_broken, &mut p).await;
+            assert!(err.is_err());
+        }
+    }
 
     fn found(model: &str) -> Found {
         let mut node = AiNode::new(ProviderKind::Ollama);

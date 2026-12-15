@@ -762,7 +762,7 @@ impl Config {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create config directory {}", dir.display()))?;
         let content = serde_norway::to_string(self)?;
-        std::fs::write(&path, content)
+        write_config_file(&path, &content)
             .with_context(|| format!("Failed to write config to {}", path.display()))?;
         Ok(())
     }
@@ -2154,6 +2154,137 @@ consents:
   azure-cli: true
 "#;
         assert_eq!(yaml, expected);
+    }
+}
+
+/// Replace a config file in one step, so that a crash halfway leaves the old one intact. Its
+/// permissions, its owner and a symlink leading to it stay.
+fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
+    // A symlink's target is what gets replaced, not the link.
+    let path = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        // Leads to a file that does not exist yet: write through it.
+        Err(_) if path.is_symlink() => return std::fs::write(path, content),
+        Err(_) => path.to_path_buf(),
+    };
+    let current = std::fs::metadata(&path).ok();
+    // Replacing a file needs no write access to it, but a read-only one is meant to stay.
+    let read_only = current.as_ref().is_some_and(|m| m.permissions().readonly());
+    if !read_only && replace_file(&path, content, current.as_ref()).is_ok() {
+        return Ok(());
+    }
+    // Some places allow writing the file but not replacing it, like a file mounted into a
+    // container. This also gives the read-only file its error.
+    std::fs::write(&path, content)
+}
+
+/// Write a temporary file next to `path` and move it into place.
+fn replace_file(
+    path: &Path,
+    content: &str,
+    current: Option<&std::fs::Metadata>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}-{count}.tmp", std::process::id()));
+    let temporary = path.with_file_name(name);
+
+    let mut file = std::fs::File::create_new(&temporary)?;
+    let written = (|| {
+        // Before the content, which may hold API keys.
+        if let Some(current) = current {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, fchown};
+                let new = file.metadata()?;
+                if (new.uid(), new.gid()) != (current.uid(), current.gid()) {
+                    fchown(&file, Some(current.uid()), Some(current.gid()))?;
+                }
+            }
+            file.set_permissions(current.permissions())?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    let replaced = written.and_then(|()| std::fs::rename(&temporary, path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    replaced
+}
+
+#[cfg(test)]
+mod write_config_file_tests {
+    use super::write_config_file;
+    use std::fs;
+
+    #[test]
+    fn leaves_only_the_config_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        for content in ["first, the longer one", "second"] {
+            write_config_file(&path, content).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The old file is replaced, never emptied and refilled: whoever has it open still sees all
+    /// of it, and so does the disk after a crash halfway.
+    #[cfg(unix)]
+    #[test]
+    fn replaces_the_file_instead_of_overwriting_it() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "old").unwrap();
+        let mut open = fs::File::open(&path).unwrap();
+        write_config_file(&path, "new").unwrap();
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles.yaml");
+        let link = dir.path().join("config.yaml");
+        fs::write(&real, "old").unwrap();
+        fs::set_permissions(&real, PermissionsExt::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        write_config_file(&link, "new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+        let mode = fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Also when the target does not exist yet.
+        fs::remove_file(&real).unwrap();
+        write_config_file(&link, "newer").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "newer");
+    }
+
+    #[test]
+    fn a_read_only_file_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "old").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        write_config_file(&path, "new").unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
     }
 }
 

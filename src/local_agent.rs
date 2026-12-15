@@ -69,13 +69,7 @@ impl LocalAgentClient {
     /// - Others: fall back to `<binary> --print <prompt>`
     fn build_command(&self, prompt: &str) -> Command {
         let mut cmd = Command::new(&self.binary);
-        let base = self
-            .binary
-            .rsplit('/')
-            .next()
-            .unwrap_or(&self.binary)
-            .to_lowercase();
-        match base.as_str() {
+        match agent_name(&self.binary).as_str() {
             "codex" => {
                 cmd.arg("exec").arg(prompt);
             }
@@ -92,6 +86,14 @@ impl LocalAgentClient {
             .stderr(Stdio::piped());
         cmd
     }
+}
+
+/// Which agent a binary is: `/opt/bin/claude` and `C:\bin\claude.exe` are both `claude`.
+pub(crate) fn agent_name(binary: &str) -> String {
+    let file = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
+    let name = file.to_lowercase();
+    let stem = [".exe", ".cmd"].iter().find_map(|e| name.strip_suffix(e));
+    stem.unwrap_or(&name).to_string()
 }
 
 #[async_trait]
@@ -279,6 +281,19 @@ mod tests {
     fn ensure_no_attachments_allows_text_only() {
         assert!(ensure_no_attachments(&[Message::user("plain text")]).is_ok());
         assert!(ensure_no_attachments(&[Message::system("sys"), Message::user("hi")]).is_ok());
+    }
+
+    #[test]
+    fn agent_name_ignores_the_folder_and_windows_extensions() {
+        for (binary, name) in [
+            ("claude", "claude"),
+            ("/opt/bin/claude", "claude"),
+            (r"C:\Tools\Codex.exe", "codex"),
+            (r"C:\npm\copilot.cmd", "copilot"),
+            ("my.agent", "my.agent"),
+        ] {
+            assert_eq!(agent_name(binary), name, "{binary}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 
 use crate::azure_discover::capabilities_for_deployment;
 use crate::config::{AiNode, Auth, Capability, ProviderKind};
+use crate::local_agent::agent_name;
 
 /// The configurable providers, in the order they are offered.
 pub(crate) const PROVIDER_ORDER: [ProviderKind; 8] = [
@@ -492,10 +493,12 @@ impl NodeDraft {
         }
         if let Some(binary) = node.binary.as_deref()
             && self.provider == ProviderKind::LocalAgent
-            && !LOCAL_AGENT_BINARIES.contains(&binary)
+            // One the node already has is not questioned.
+            && base.binary.as_deref() != Some(binary)
+            && !LOCAL_AGENT_BINARIES.contains(&agent_name(binary).as_str())
         {
             bail!(
-                "unknown agent '{binary}'. Valid: {}",
+                "unknown agent '{binary}'. Valid: {}, also with a path",
                 join(&LOCAL_AGENT_BINARIES)
             );
         }
@@ -539,11 +542,11 @@ impl NodeDraft {
 /// The id a node gets from its provider and model, deployment or binary.
 pub(crate) fn node_id(node: &AiNode) -> String {
     let name = match node.provider {
-        ProviderKind::AzureOpenAi => &node.deployment,
-        ProviderKind::LocalAgent => &node.binary,
-        _ => &node.model,
+        ProviderKind::AzureOpenAi => node.deployment.clone(),
+        ProviderKind::LocalAgent => node.binary.as_deref().map(agent_name),
+        _ => node.model.clone(),
     };
-    format!("{}/{}", node.provider, name.as_deref().unwrap_or_default())
+    format!("{}/{}", node.provider, name.unwrap_or_default())
 }
 
 /// Comma-separated list for messages.

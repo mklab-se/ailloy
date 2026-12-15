@@ -263,7 +263,7 @@ Examples:
   ailloy ai config edit fast
 
   # Change just this
-  ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+  ailloy ai config edit fast --deployment gpt-6.1-sol --set chat.max_tokens=2000
 
 Changing the model, deployment or agent renames the node. Defaults, fallbacks and a key in the
 OS keychain follow."

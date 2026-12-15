@@ -370,7 +370,7 @@ ailloy ai config add openai --model gpt-6.1
 ailloy ai config add azure-openai --endpoint https://my.openai.azure.com --deployment gpt-6.1 \
   --auth azure-cli --alias fast --default chat
 echo "$KEY" | ailloy ai config add openai --model gpt-6.1 --auth keychain --key-stdin
-ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+ailloy ai config edit fast --deployment gpt-6.1-sol --set chat.max_tokens=2000
 ailloy ai config remove fast --yes
 ailloy ai config discover --azure --resource my-resource --add-all
 ```
@@ -383,7 +383,7 @@ ailloy ai config discover --azure --resource my-resource --add-all
 | `microsoft-foundry` | `--endpoint`, `--model` (the deployment's name) | `--api-version` | `azure-cli`, `keychain`, `api-key`, `managed-identity` |
 | `vertex-ai` | `--project`, `--model` | `--location` | `gcloud-cli` |
 | `ollama` | `--model` | `--endpoint` | |
-| `local-agent` | `--binary claude\|codex\|copilot` | | |
+| `local-agent` | `--binary claude\|codex\|copilot`, or a path to one | | |
 | `typesafe` | | `--model`, `--endpoint` | `env`, `keychain`, `api-key` |
 
 | Flag | Meaning |
