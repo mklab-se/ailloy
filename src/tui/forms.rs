@@ -170,7 +170,12 @@ fn auth_options(provider: &ProviderKind) -> Vec<String> {
             vec!["env".into(), "api_key".into(), "keychain".into()]
         }
         ProviderKind::AzureOpenAi | ProviderKind::MicrosoftFoundry => {
-            vec!["api_key".into(), "keychain".into(), "azure_cli".into()]
+            vec![
+                "api_key".into(),
+                "keychain".into(),
+                "azure_cli".into(),
+                "managed_identity".into(),
+            ]
         }
         ProviderKind::VertexAi => vec!["gcloud_cli".into()],
         ProviderKind::Ollama | ProviderKind::LocalAgent => vec![],
@@ -205,6 +210,7 @@ fn auth_choice_for(auth: &Option<Auth>) -> Option<&'static str> {
         Some(Auth::Keychain(_)) => Some("keychain"),
         Some(Auth::AzureCli(_)) => Some("azure_cli"),
         Some(Auth::GcloudCli(_)) => Some("gcloud_cli"),
+        Some(Auth::ManagedIdentity(_)) => Some("managed_identity"),
         None => None,
     }
 }
@@ -441,6 +447,7 @@ impl NodeForm {
             "keychain" => Auth::Keychain(true),
             "azure_cli" => Auth::AzureCli(true),
             "gcloud_cli" => Auth::GcloudCli(true),
+            "managed_identity" => Auth::ManagedIdentity(true),
             other => return Err(anyhow!("unknown auth method '{other}'")),
         };
         Ok(Some(auth))

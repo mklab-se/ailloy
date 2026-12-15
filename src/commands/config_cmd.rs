@@ -280,7 +280,10 @@ pub fn run_show() -> Result<()> {
             Some(Auth::Keychain(_)) => println!("      {} OS keychain", "Auth:".dimmed()),
             Some(Auth::AzureCli(_)) => println!("      {} azure_cli", "Auth:".dimmed()),
             Some(Auth::GcloudCli(_)) => println!("      {} gcloud_cli", "Auth:".dimmed()),
-            None => {}
+            Some(Auth::ManagedIdentity(_)) => {
+                println!("      {} managed_identity", "Auth:".dimmed())
+            }
+            Some(_) | None => {}
         }
     }
 

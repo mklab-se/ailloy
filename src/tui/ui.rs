@@ -61,6 +61,7 @@ fn auth_label(auth: &Option<Auth>) -> String {
         Some(Auth::Keychain(_)) => "keychain".to_string(),
         Some(Auth::AzureCli(_)) => "azure-cli".to_string(),
         Some(Auth::GcloudCli(_)) => "gcloud-cli".to_string(),
+        Some(Auth::ManagedIdentity(_)) => "managed-identity".to_string(),
         None => "none".to_string(),
     }
 }

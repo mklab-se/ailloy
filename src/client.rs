@@ -1401,9 +1401,9 @@ fn resolve_auth_api_key(auth: &Auth, node_id: &str) -> Result<String> {
         }),
         Auth::ApiKey(key) => Ok(key.clone()),
         Auth::Keychain(_) => crate::config::keychain_secret(node_id),
-        Auth::AzureCli(_) | Auth::GcloudCli(_) => {
+        Auth::AzureCli(_) | Auth::GcloudCli(_) | Auth::ManagedIdentity(_) => {
             anyhow::bail!(
-                "Node '{}' uses CLI-based auth, not an API key",
+                "Node '{}' uses token-based auth, not an API key",
                 node_id
             )
         }
@@ -1427,6 +1427,7 @@ fn resolve_azure_auth(node: &AiNode, node_id: &str) -> Result<crate::azure::Azur
             Ok(crate::azure::AzureAuth::ApiKey(key))
         }
         Some(Auth::AzureCli(_)) | None => Ok(crate::azure::AzureAuth::AzureCli),
+        Some(Auth::ManagedIdentity(_)) => Ok(crate::azure::AzureAuth::ManagedIdentity),
         Some(Auth::GcloudCli(_)) => {
             anyhow::bail!(
                 "Node '{}' uses gcloud auth but is an Azure provider",

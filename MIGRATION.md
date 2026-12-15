@@ -1,3 +1,12 @@
+# Migrating from ailloy 4.x to 5.0
+
+5.0 adds managed identity auth for Azure nodes. The only break: `Auth` and
+`AzureAuth` gained a variant and are now `#[non_exhaustive]`, so a `match` on
+either outside ailloy needs a wildcard arm (`Some(_) => ...`). Tools that never
+match on them only need a version bump.
+
+---
+
 # Migrating from ailloy 3.x to 4.0
 
 4.0 removes the chat emulation of `eval` and adds failover. Only decision models answer eval

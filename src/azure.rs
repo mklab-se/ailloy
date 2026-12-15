@@ -32,13 +32,17 @@ pub(crate) fn az_cli_token_from_stdout(stdout: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Authentication method for Azure OpenAI.
+/// Authentication method for Azure OpenAI and Microsoft Foundry.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum AzureAuth {
     /// API key passed as a header.
     ApiKey(String),
     /// Authenticate via `az` CLI (Azure Active Directory).
     AzureCli,
+    /// The managed identity of the Azure resource the process runs on
+    /// (see [`crate::managed_identity`]).
+    ManagedIdentity,
 }
 
 /// Client for the Azure OpenAI Service.
@@ -281,6 +285,12 @@ impl AzureOpenAiClient {
     async fn get_auth_header(&self) -> Result<(&'static str, String)> {
         match &self.auth {
             AzureAuth::ApiKey(key) => Ok(("api-key", key.clone())),
+            AzureAuth::ManagedIdentity => {
+                let token =
+                    crate::managed_identity::token(crate::managed_identity::COGNITIVE_SERVICES)
+                        .await?;
+                Ok(("Authorization", format!("Bearer {}", token)))
+            }
             AzureAuth::AzureCli => {
                 let output = tokio::process::Command::new("az")
                     .args([

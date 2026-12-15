@@ -289,6 +289,12 @@ impl FoundryClient {
     async fn get_auth_header(&self) -> Result<(&'static str, String)> {
         match &self.auth {
             AzureAuth::ApiKey(key) => Ok(("api-key", key.clone())),
+            AzureAuth::ManagedIdentity => {
+                let token =
+                    crate::managed_identity::token(crate::managed_identity::COGNITIVE_SERVICES)
+                        .await?;
+                Ok(("Authorization", format!("Bearer {}", token)))
+            }
             AzureAuth::AzureCli => {
                 let output = tokio::process::Command::new("az")
                     .args([

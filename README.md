@@ -541,6 +541,26 @@ ailloy ai config set-key openai/gpt-5.4-mini   # prompts for the key, stores it 
 
 This switches the node's auth to `keychain: true`, so the key never touches the config file. Keys are stored under service `ailloy` with the node ID as account. Keychain support is behind the `keychain` feature (enabled by default).
 
+### Managed identity (inside Azure)
+
+A tool running in Azure (Container Apps, App Service, Functions, a VM) can reach Azure OpenAI and
+Microsoft Foundry with the managed identity of the resource it runs on, with no key and no `az`:
+
+```yaml
+nodes:
+  microsoft-foundry/Decision-1.1:
+    provider: microsoft-foundry
+    model: Decision-1.1
+    endpoint: https://<resource>.services.ai.azure.com
+    auth: { managed_identity: true }
+    capabilities: [eval]
+```
+
+A user-assigned identity is picked by its client id in `AZURE_CLIENT_ID` (as the Azure SDKs do);
+without it the system-assigned identity is used. The identity needs the "Cognitive Services User"
+role on the resource. Tokens are cached until five minutes before they expire. Outside Azure the
+token request fails with a message saying so.
+
 ### Local project config
 
 Create `.ailloy.yaml` in your project root to override or add nodes for that project. Local config is used instead of global config (nodes and defaults merge; consents are global-only).

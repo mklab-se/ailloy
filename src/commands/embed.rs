@@ -105,6 +105,8 @@ fn run_info(args: &EmbedArgs, config: &Config) -> Result<()> {
         Some(Auth::Env(var)) => println!("{} env ({})", "Auth:".bold(), var),
         Some(Auth::AzureCli(_)) => println!("{} Azure CLI", "Auth:".bold()),
         Some(Auth::GcloudCli(_)) => println!("{} gcloud CLI", "Auth:".bold()),
+        Some(Auth::ManagedIdentity(_)) => println!("{} managed identity", "Auth:".bold()),
+        Some(_) => println!("{} other", "Auth:".bold()),
         None => println!("{} none", "Auth:".bold()),
     }
 

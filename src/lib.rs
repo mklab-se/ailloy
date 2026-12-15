@@ -36,6 +36,7 @@ pub mod eval;
 pub mod foundry;
 pub mod local_agent;
 mod mai_images;
+pub mod managed_identity;
 pub mod ollama;
 pub mod openai;
 mod openai_images;

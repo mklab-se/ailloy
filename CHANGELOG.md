@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0] - 2026-12-07
+
+### Breaking changes
+
+- `Auth` and `AzureAuth` are now `#[non_exhaustive]` and have a new variant each
+  (`Auth::ManagedIdentity`, `AzureAuth::ManagedIdentity`): a `match` on them outside the crate needs
+  a wildcard arm. Future auth methods will no longer be breaking
+
+### Added
+
+- Managed identity for Azure OpenAI and Microsoft Foundry nodes: `auth: { managed_identity: true }`
+  gets tokens from the Azure resource the process runs on (Container Apps, App Service and
+  Functions through `IDENTITY_ENDPOINT`, VMs through the Instance Metadata Service), with a
+  user-assigned identity picked by `AZURE_CLIENT_ID`. Tokens are cached until five minutes before
+  they expire. `ailloy ai config` offers it for Azure nodes; `ailloy::managed_identity::token`
+  is public
+
 ## [4.0.0] - 2026-12-07
 
 ### Breaking changes

@@ -186,6 +186,7 @@ impl std::str::FromStr for Capability {
 
 /// Authentication strategy for an AI node.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Auth {
     /// Read API key from an environment variable.
     Env(String),
@@ -197,6 +198,10 @@ pub enum Auth {
     Keychain(bool),
     /// Authenticate via Azure CLI (`az login`).
     AzureCli(bool),
+    /// Authenticate with the managed identity of the Azure resource the
+    /// process runs on (Container Apps, App Service, VMs). A user-assigned
+    /// identity is picked by `AZURE_CLIENT_ID`.
+    ManagedIdentity(bool),
     /// Authenticate via Google Cloud CLI (`gcloud auth`).
     GcloudCli(bool),
 }
@@ -214,6 +219,8 @@ struct AuthHelper {
     azure_cli: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gcloud_cli: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_identity: Option<bool>,
 }
 
 impl Serialize for Auth {
@@ -228,6 +235,7 @@ impl Serialize for Auth {
                 keychain: None,
                 azure_cli: None,
                 gcloud_cli: None,
+                managed_identity: None,
             },
             Auth::ApiKey(v) => AuthHelper {
                 env: None,
@@ -235,6 +243,7 @@ impl Serialize for Auth {
                 keychain: None,
                 azure_cli: None,
                 gcloud_cli: None,
+                managed_identity: None,
             },
             Auth::Keychain(v) => AuthHelper {
                 env: None,
@@ -242,6 +251,7 @@ impl Serialize for Auth {
                 keychain: Some(*v),
                 azure_cli: None,
                 gcloud_cli: None,
+                managed_identity: None,
             },
             Auth::AzureCli(v) => AuthHelper {
                 env: None,
@@ -249,6 +259,7 @@ impl Serialize for Auth {
                 keychain: None,
                 azure_cli: Some(*v),
                 gcloud_cli: None,
+                managed_identity: None,
             },
             Auth::GcloudCli(v) => AuthHelper {
                 env: None,
@@ -256,6 +267,15 @@ impl Serialize for Auth {
                 keychain: None,
                 azure_cli: None,
                 gcloud_cli: Some(*v),
+                managed_identity: None,
+            },
+            Auth::ManagedIdentity(v) => AuthHelper {
+                env: None,
+                api_key: None,
+                keychain: None,
+                azure_cli: None,
+                gcloud_cli: None,
+                managed_identity: Some(*v),
             },
         };
         helper.serialize(serializer)
@@ -277,9 +297,11 @@ impl<'de> Deserialize<'de> for Auth {
             Ok(Auth::AzureCli(v))
         } else if let Some(v) = helper.gcloud_cli {
             Ok(Auth::GcloudCli(v))
+        } else if let Some(v) = helper.managed_identity {
+            Ok(Auth::ManagedIdentity(v))
         } else {
             Err(serde::de::Error::custom(
-                "auth must have one of: env, api_key, keychain, azure_cli, gcloud_cli",
+                "auth must have one of: env, api_key, keychain, azure_cli, gcloud_cli, managed_identity",
             ))
         }
     }
@@ -1373,6 +1395,14 @@ mod tests {
         let yaml = "api_key: sk-test\n";
         let parsed: Auth = serde_norway::from_str(yaml).unwrap();
         assert_eq!(parsed, Auth::ApiKey("sk-test".to_string()));
+    }
+
+    #[test]
+    fn test_auth_serde_managed_identity() {
+        let parsed: Auth = serde_norway::from_str("managed_identity: true\n").unwrap();
+        assert_eq!(parsed, Auth::ManagedIdentity(true));
+        let back = serde_norway::to_string(&parsed).unwrap();
+        assert_eq!(back.trim(), "managed_identity: true");
     }
 
     #[test]
