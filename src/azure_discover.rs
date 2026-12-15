@@ -6,6 +6,8 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::config::{AiNode, Auth, Capability, ProviderKind};
+
 /// An Azure subscription from `az account list`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +75,17 @@ pub struct AzDeploymentModel {
     pub version: Option<String>,
 }
 
+impl AzDeployment {
+    /// The deployed model's name, or the deployment's when Azure does not say.
+    pub(crate) fn model_name(&self) -> &str {
+        self.properties
+            .as_ref()
+            .and_then(|p| p.model.as_ref())
+            .and_then(|m| m.name.as_deref())
+            .unwrap_or(&self.name)
+    }
+}
+
 impl std::fmt::Display for AzDeployment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let model_info = self
@@ -85,34 +98,48 @@ impl std::fmt::Display for AzDeployment {
     }
 }
 
-/// List enabled Azure subscriptions.
-pub async fn list_subscriptions() -> Result<Vec<AzSubscription>> {
-    let output = tokio::process::Command::new("az")
-        .args([
-            "account",
-            "list",
-            "--query",
-            "[?state=='Enabled']",
-            "-o",
-            "json",
-        ])
+/// `args` with the subscription and the output format added.
+fn scoped(args: &[&str], subscription: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if let Some(subscription) = subscription {
+        args.extend(["--subscription".to_string(), subscription.to_string()]);
+    }
+    args.extend(["-o".to_string(), "json".to_string()]);
+    args
+}
+
+/// Run an `az` command and parse its JSON. `command` names it in errors.
+async fn az_json<T: serde::de::DeserializeOwned>(command: &str, args: Vec<String>) -> Result<T> {
+    let output = tokio::process::Command::new(crate::program::resolve("az"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
         .output()
         .await
-        .context("Failed to run 'az account list'")?;
+        .with_context(|| format!("failed to run '{command}'. Is the Azure CLI installed?"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("az account list failed: {}", stderr.trim());
+        anyhow::bail!(
+            "{command} failed: {}. If you are not logged in, run 'az login'",
+            stderr.trim().trim_end_matches('.')
+        );
     }
-
-    let subs: Vec<AzSubscription> =
-        serde_json::from_slice(&output.stdout).context("Failed to parse subscription list")?;
-    Ok(subs)
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("failed to parse the output of '{command}'"))
 }
 
-/// Set the active Azure subscription.
+/// List enabled Azure subscriptions.
+pub async fn list_subscriptions() -> Result<Vec<AzSubscription>> {
+    let args = ["account", "list", "--query", "[?state=='Enabled']"];
+    az_json("az account list", scoped(&args, None)).await
+}
+
+/// Set the active Azure subscription, for every later use of `az` too.
+///
+/// To only look into a subscription, pass it to [`list_openai_resources_in`],
+/// [`list_foundry_resources_in`] and [`list_deployments_in`] instead.
 pub async fn set_subscription(subscription_id: &str) -> Result<()> {
-    let output = tokio::process::Command::new("az")
+    let output = tokio::process::Command::new(crate::program::resolve("az"))
         .args(["account", "set", "-s", subscription_id])
         .output()
         .await
@@ -127,60 +154,35 @@ pub async fn set_subscription(subscription_id: &str) -> Result<()> {
 
 /// List Azure OpenAI (Cognitive Services) resources in the current subscription.
 pub async fn list_openai_resources() -> Result<Vec<AzCognitiveAccount>> {
-    let output = tokio::process::Command::new("az")
-        .args([
-            "cognitiveservices",
-            "account",
-            "list",
-            "--query",
-            "[?kind=='OpenAI']",
-            "-o",
-            "json",
-        ])
-        .output()
-        .await
-        .context("Failed to run 'az cognitiveservices account list'")?;
+    list_openai_resources_in(None).await
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "az cognitiveservices account list failed: {}",
-            stderr.trim()
-        );
-    }
-
-    let resources: Vec<AzCognitiveAccount> =
-        serde_json::from_slice(&output.stdout).context("Failed to parse resource list")?;
-    Ok(resources)
+/// List Azure OpenAI resources in a subscription (id or name), `None` for the current one.
+pub async fn list_openai_resources_in(
+    subscription: Option<&str>,
+) -> Result<Vec<AzCognitiveAccount>> {
+    list_accounts("[?kind=='OpenAI']", subscription).await
 }
 
 /// List Microsoft Foundry (AI Services) resources in the current subscription.
 pub async fn list_foundry_resources() -> Result<Vec<AzCognitiveAccount>> {
-    let output = tokio::process::Command::new("az")
-        .args([
-            "cognitiveservices",
-            "account",
-            "list",
-            "--query",
-            "[?kind=='AIServices']",
-            "-o",
-            "json",
-        ])
-        .output()
-        .await
-        .context("Failed to run 'az cognitiveservices account list'")?;
+    list_foundry_resources_in(None).await
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "az cognitiveservices account list failed: {}",
-            stderr.trim()
-        );
-    }
+/// List Microsoft Foundry resources in a subscription (id or name), `None` for the current one.
+pub async fn list_foundry_resources_in(
+    subscription: Option<&str>,
+) -> Result<Vec<AzCognitiveAccount>> {
+    list_accounts("[?kind=='AIServices']", subscription).await
+}
 
-    let resources: Vec<AzCognitiveAccount> =
-        serde_json::from_slice(&output.stdout).context("Failed to parse resource list")?;
-    Ok(resources)
+async fn list_accounts(query: &str, subscription: Option<&str>) -> Result<Vec<AzCognitiveAccount>> {
+    let args = ["cognitiveservices", "account", "list", "--query", query];
+    az_json(
+        "az cognitiveservices account list",
+        scoped(&args, subscription),
+    )
+    .await
 }
 
 /// List deployments on an Azure Cognitive Services (OpenAI) resource.
@@ -188,48 +190,79 @@ pub async fn list_deployments(
     resource_group: &str,
     account_name: &str,
 ) -> Result<Vec<AzDeployment>> {
-    let output = tokio::process::Command::new("az")
-        .args([
-            "cognitiveservices",
-            "account",
-            "deployment",
-            "list",
-            "-g",
-            resource_group,
-            "-n",
-            account_name,
-            "-o",
-            "json",
-        ])
-        .output()
-        .await
-        .context("Failed to run 'az cognitiveservices account deployment list'")?;
+    list_deployments_in(None, resource_group, account_name).await
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("az deployment list failed: {}", stderr.trim());
+/// List deployments on a resource in a subscription (id or name), `None` for the current one.
+pub async fn list_deployments_in(
+    subscription: Option<&str>,
+    resource_group: &str,
+    account_name: &str,
+) -> Result<Vec<AzDeployment>> {
+    let args = [
+        "cognitiveservices",
+        "account",
+        "deployment",
+        "list",
+        "-g",
+        resource_group,
+        "-n",
+        account_name,
+    ];
+    az_json(
+        "az cognitiveservices account deployment list",
+        scoped(&args, subscription),
+    )
+    .await
+}
+
+/// The node for a deployment on an Azure OpenAI or Microsoft Foundry resource, with its id.
+/// It authenticates with the Azure CLI's login.
+pub fn node_for_deployment(
+    provider: &ProviderKind,
+    resource: &AzCognitiveAccount,
+    deployment: &AzDeployment,
+) -> Result<(String, AiNode)> {
+    let endpoint = resource
+        .endpoint()
+        .with_context(|| format!("resource '{}' has no endpoint", resource.name))?
+        .trim_end_matches('/');
+    let mut node = AiNode::new(provider.clone());
+    // Both services address a model by its deployment's name.
+    match provider {
+        ProviderKind::AzureOpenAi => {
+            node.endpoint = Some(endpoint.to_string());
+            node.deployment = Some(deployment.name.clone());
+        }
+        ProviderKind::MicrosoftFoundry => {
+            node.endpoint =
+                Some(endpoint.replace(".cognitiveservices.azure.com", ".services.ai.azure.com"));
+            node.model = Some(deployment.name.clone());
+        }
+        other => anyhow::bail!("{other} has no Azure deployments"),
     }
-
-    let deployments: Vec<AzDeployment> =
-        serde_json::from_slice(&output.stdout).context("Failed to parse deployment list")?;
-    Ok(deployments)
+    node.auth = Some(Auth::AzureCli(true));
+    node.capabilities = capabilities_for_deployment(deployment.model_name());
+    Ok((format!("{provider}/{}", deployment.name), node))
 }
 
 /// Pre-select capabilities for a discovered deployment based on its model
-/// name, so the `ai config` wizard doesn't default every deployment to Chat.
+/// name, so discovery doesn't default every deployment to Chat.
 ///
-/// Matching is case-insensitive by prefix/substring: `gpt-image*`/`dall-e*`
-/// deployments get [`Capability::Image`], `sora*` deployments get
+/// Matching is case-insensitive by prefix/substring: `gpt-image*`/`dall-e*`/
+/// `*mai-image*` deployments get [`Capability::Image`], `sora*` deployments get
 /// [`Capability::Video`], embedding models (`*embedding*`) get
-/// [`Capability::Embedding`], and everything else defaults to
-/// [`Capability::Chat`]. The wizard still lets the user override the
-/// pre-selection.
-pub fn capabilities_for_deployment(model_name: &str) -> Vec<crate::config::Capability> {
-    use crate::config::Capability;
-
+/// [`Capability::Embedding`], `*microsoft-decision*` deployments get
+/// [`Capability::Eval`], and everything else defaults to [`Capability::Chat`].
+pub fn capabilities_for_deployment(model_name: &str) -> Vec<Capability> {
     let normalized = model_name.to_ascii_lowercase();
-    if normalized.starts_with("gpt-image") || normalized.starts_with("dall-e") {
+    if normalized.starts_with("gpt-image")
+        || normalized.starts_with("dall-e")
+        || normalized.contains("mai-image")
+    {
         vec![Capability::Image]
+    } else if normalized.contains("microsoft-decision") {
+        vec![Capability::Eval]
     } else if normalized.starts_with("sora") {
         vec![Capability::Video]
     } else if normalized.contains("embedding") {
@@ -458,5 +491,72 @@ mod tests {
             capabilities_for_deployment("claude-sonnet-5"),
             vec![crate::config::Capability::Chat]
         );
+    }
+
+    fn resource() -> AzCognitiveAccount {
+        serde_json::from_str(
+            r#"{"name": "res", "kind": "AIServices", "location": "swedencentral",
+                "resourceGroup": "rg",
+                "properties": {"endpoint": "https://res.cognitiveservices.azure.com/"}}"#,
+        )
+        .unwrap()
+    }
+
+    fn deployment(name: &str, model: &str) -> AzDeployment {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "properties": {"model": {"name": model}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn foundry_node_uses_the_deployment_name_and_the_foundry_host() {
+        let (id, node) = node_for_deployment(
+            &ProviderKind::MicrosoftFoundry,
+            &resource(),
+            &deployment("my-terra", "gpt-6.1-terra"),
+        )
+        .unwrap();
+        assert_eq!(id, "microsoft-foundry/my-terra");
+        assert_eq!(node.model.as_deref(), Some("my-terra"));
+        assert_eq!(
+            node.endpoint.as_deref(),
+            Some("https://res.services.ai.azure.com")
+        );
+        assert_eq!(node.auth, Some(Auth::AzureCli(true)));
+        assert_eq!(node.capabilities, [Capability::Chat]);
+    }
+
+    #[test]
+    fn azure_openai_node_gets_its_capabilities_from_the_model() {
+        let (id, node) = node_for_deployment(
+            &ProviderKind::AzureOpenAi,
+            &resource(),
+            &deployment("pictures", "gpt-image-2"),
+        )
+        .unwrap();
+        assert_eq!(id, "azure-openai/pictures");
+        assert_eq!(node.deployment.as_deref(), Some("pictures"));
+        assert_eq!(node.capabilities, [Capability::Image]);
+    }
+
+    #[test]
+    fn microsoft_models_get_their_capability() {
+        assert_eq!(
+            capabilities_for_deployment("MAI-Image-2.6-Flash"),
+            [Capability::Image]
+        );
+        assert_eq!(
+            capabilities_for_deployment("Microsoft-Decision-1"),
+            [Capability::Eval]
+        );
+    }
+
+    #[test]
+    fn the_subscription_is_passed_per_call() {
+        let args = scoped(&["cognitiveservices", "account", "list"], Some("sub-1"));
+        assert_eq!(args[3..], ["--subscription", "sub-1", "-o", "json"]);
+        let args = scoped(&["cognitiveservices", "account", "list"], None);
+        assert_eq!(args[3..], ["-o", "json"]);
     }
 }

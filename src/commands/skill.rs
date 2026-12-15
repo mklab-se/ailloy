@@ -95,9 +95,10 @@ Judge / test:
 Configuration:
 
 - `ailloy ai status`: show configured defaults per capability (chat, image, video, embedding, eval)
-- `ailloy ai config`: full-screen node configuration dashboard (TTY)
-- `ailloy ai config list-nodes` / `show-node ID`: inspect nodes non-interactively
-- `ailloy ai config set-default NODE --task chat|image|video|embedding|eval`: set defaults
+- `ailloy ai config list` / `show NODE`: inspect nodes
+- `ailloy ai config add PROVIDER --model M ...` / `edit NODE --set KEY=VALUE ...` / `remove NODE --yes`: change nodes without questions
+- `ailloy ai config default chat|image|video|embedding|eval NODE`: set defaults
+- `ailloy ai config` / `ailloy ai config discover`: for the user to run themselves, they ask questions in the terminal
 
 Nodes can carry per-node default parameters (e.g. `image.quality`,
 `video.seconds`, `chat.temperature`) under a `defaults:` map; explicit flags

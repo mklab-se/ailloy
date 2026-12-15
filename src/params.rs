@@ -4,8 +4,7 @@
 //! carry as defaults (e.g. `image.size`, `chat.temperature`). It is pure data
 //! plus lookup/validation helpers, with no I/O and no feature gate. Consumers:
 //! client-side defaults resolution (merging a node's stored defaults into a
-//! request) and the interactive config TUI (rendering an editable parameter
-//! table per node, filtered by provider and capability).
+//! request) and the configuration commands (validating `--set KEY=VALUE`).
 
 use crate::config::{Capability, ProviderKind};
 
@@ -29,12 +28,12 @@ pub struct ParamDef {
     pub key: &'static str,
     /// Capability this parameter applies to.
     pub capability: Capability,
-    /// Human-readable label for display in the TUI.
+    /// Human-readable label for display.
     pub label: &'static str,
     /// The value shape used for validation and input rendering.
     pub kind: ParamKind,
     /// A display hint for the provider default, if any. Not auto-sent:
-    /// purely informational (e.g. shown as a placeholder in the TUI).
+    /// purely informational (e.g. shown as a placeholder).
     pub default: Option<&'static str>,
     /// Providers this parameter applies to. Empty means "all providers that
     /// support this parameter's capability".

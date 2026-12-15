@@ -114,18 +114,14 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Nodes(cmd) => commands::ai::run_legacy_nodes(cmd).await,
-        Commands::Discover(_) => {
+        Commands::Discover(args) => {
             eprintln!(
                 "{}",
-                "Note: 'ailloy discover' has been removed. Discovery is now part of 'ailloy ai config'."
+                "Note: 'ailloy discover' is deprecated, use 'ailloy ai config discover' instead."
                     .yellow()
                     .dimmed()
             );
-            eprintln!(
-                "Run {} to configure AI providers.",
-                "'ailloy ai config'".bold()
-            );
-            Ok(())
+            commands::ai::run_discover(args).await
         }
     };
 

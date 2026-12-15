@@ -519,7 +519,7 @@ impl Client {
     }
 
     /// A client for one config node.
-    fn for_config_node(id: &str, node: &AiNode) -> Result<Self> {
+    pub(crate) fn for_config_node(id: &str, node: &AiNode) -> Result<Self> {
         let provider = create_provider_from_node(id, node)?;
         let mut client = Self::single(provider, node.node_defaults.clone());
         client.node = Some((id.to_string(), node.clone()));

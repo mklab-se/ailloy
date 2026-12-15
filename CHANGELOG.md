@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Auth` and `AzureAuth` are now `#[non_exhaustive]` and have a new variant each
   (`Auth::ManagedIdentity`, `AzureAuth::ManagedIdentity`): a `match` on them outside the crate needs
   a wildcard arm. Future auth methods will no longer be breaking
+- The full-screen configuration dashboard is gone. `ailloy ai config` and the library's
+  `run_interactive_config`, `add_node_interactive` and `edit_node_interactive` (same signatures)
+  ask plain questions line by line instead, so tools that embed them need no code change
 
 ### Added
 
@@ -21,6 +24,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user-assigned identity picked by `AZURE_CLIENT_ID`. Tokens are cached until five minutes before
   they expire. `ailloy ai config` offers it for Azure nodes; `ailloy::managed_identity::token`
   is public
+- Configure nodes with plain commands: `ailloy ai config add`, `edit`, `remove`, `list`, `show`,
+  `default`. Everything can be given as flags, with no questions asked; on a terminal the rest is
+  asked for, and in a script a missing value is an error naming the flag. API keys are piped in
+  with `--key-stdin`. The old names (`add-node`, `edit-node`, ...) still work
+- `ailloy ai config discover`: lists Azure OpenAI and Microsoft Foundry deployments (through the
+  Azure CLI's login), Ollama models, local agents and API keys in the environment, and adds the
+  ones you pick. `--azure`, `--local`, `--env`, `--subscription` and `--resource` narrow it,
+  `--add-all` is for scripts
+- The same as library API for tools that embed ailloy, in `config_tui`: `add_node`, `edit_node`,
+  `remove_node`, `set_default_node`, `discover` and `prompt_secret`, with `AddNodeOptions`,
+  `EditNodeOptions`, `DiscoverOptions` and `AuthChoice`. `azure_discover` gained
+  `list_openai_resources_in`, `list_foundry_resources_in`, `list_deployments_in` and
+  `node_for_deployment`
+- Completion from your configured nodes is documented for PowerShell
+
+### Changed
+
+- Changing a node's model, deployment or agent carries its defaults, fallbacks and keychain key to
+  the new node ID; the dashboard dropped them
+- Discovery no longer changes the Azure CLI's current subscription
+- Setting a default checks that the node has the capability (`ailloy ai config default` and the old
+  `set-default`)
+- `ailloy ai config show` takes an optional node, and shows its default parameters
+
+### Removed
+
+- The `ratatui`, `crossterm` and `inquire` dependencies, replaced by `rpassword` for typing API
+  keys unseen
+
+### Fixed
+
+- Configuring in PowerShell and cmd on Windows, where the dashboard took every key press twice
+- The Azure and Google Cloud CLIs are found on Windows, where they are `.cmd` scripts
+- Discovered Microsoft Foundry nodes use the deployment's name instead of the model's, which broke
+  when the two differed. MAI-Image and Microsoft-Decision deployments get the right capability
+- `ailloy ai test` works with nodes that keep their key in the OS keychain
 
 ## [4.0.0] - 2026-12-07
 

@@ -93,8 +93,8 @@ ailloy completion powershell >> $PROFILE
 ### Dynamic completions (recommended)
 
 Static scripts can't know your configured nodes. For completion that also
-completes `--node` and node-id arguments (`ai config set-default`,
-`edit-node`, `delete-node`, `show-node`, `set-key`) from the nodes in your
+completes `--node` and node-id arguments (`ai config edit`, `remove`,
+`show`, `default`, `set-key`) from the nodes in your
 config (showing each node's provider and model as a hint), register ailloy's
 built-in completer instead. It runs `ailloy` itself on each Tab, so new nodes
 show up immediately with no regeneration.
@@ -108,6 +108,11 @@ source <(COMPLETE=bash ailloy)
 
 # fish: add to ~/.config/fish/completions/ailloy.fish
 COMPLETE=fish ailloy | source
+```
+
+```powershell
+# PowerShell: add to $PROFILE
+$env:COMPLETE = "powershell"; ailloy | Out-String | Invoke-Expression; Remove-Item Env:\COMPLETE
 ```
 
 Reload your shell (or `source` the rc file) afterwards. Use either the static

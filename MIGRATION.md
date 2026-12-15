@@ -1,9 +1,36 @@
 # Migrating from ailloy 4.x to 5.0
 
-5.0 adds managed identity auth for Azure nodes. The only break: `Auth` and
-`AzureAuth` gained a variant and are now `#[non_exhaustive]`, so a `match` on
-either outside ailloy needs a wildcard arm (`Some(_) => ...`). Tools that never
-match on them only need a version bump.
+5.0 adds managed identity auth for Azure nodes and replaces the full-screen configuration dashboard
+with plain commands and questions. Most tools only need a version bump.
+
+## 1. `match` on `Auth`
+
+`Auth` and `AzureAuth` gained a variant and are now `#[non_exhaustive]`, so a `match` on either
+outside ailloy needs a wildcard arm (`Some(_) => ...`).
+
+## 2. Configuration looks different, the API does not
+
+`config_tui::run_interactive_config`, `add_node_interactive` and `edit_node_interactive` keep their
+signatures. Your users now see a numbered menu and line-by-line questions under `<tool> ai config`,
+which work in every shell, PowerShell included. The `config-tui` feature keeps its name but pulls
+in only `colored` and `rpassword`.
+
+To offer one-command configuration in your own tool, fill in the options from your flags:
+
+```rust
+use ailloy::config::{Config, ProviderKind};
+use ailloy::config_tui::{AddNodeOptions, add_node};
+
+let mut opts = AddNodeOptions::default();
+opts.provider = Some(ProviderKind::Anthropic);
+opts.model = Some("claude-sonnet-5-5".into());
+opts.command_prefix = Some("my-tool ai config".into()); // used in hints
+add_node(&mut Config::load_global()?, opts).await?;
+```
+
+`edit_node`, `remove_node`, `set_default_node` and `discover` work the same way (`remove_node` and
+`set_default_node` take the command name as their last argument). Hints in their messages name the
+flags of ailloy's own CLI (`--endpoint`, `--key-stdin`, `--yes`), so use those names.
 
 ---
 

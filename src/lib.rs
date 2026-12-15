@@ -28,6 +28,8 @@ pub mod blocking;
 pub mod client;
 pub mod config;
 #[cfg(feature = "config-tui")]
+pub(crate) mod config_flow;
+#[cfg(feature = "config-tui")]
 pub mod config_tui;
 pub mod conversation;
 pub mod discover;
@@ -37,15 +39,20 @@ pub mod foundry;
 pub mod local_agent;
 mod mai_images;
 pub mod managed_identity;
+#[cfg(feature = "config-tui")]
+pub(crate) mod node_actions;
+#[cfg(feature = "config-tui")]
+pub(crate) mod node_build;
 pub mod ollama;
 pub mod openai;
 mod openai_images;
 pub mod params;
 pub mod pricing;
+mod program;
+#[cfg(feature = "config-tui")]
+pub(crate) mod prompt;
 pub mod retirement;
 pub mod terminal;
-#[cfg(feature = "config-tui")]
-pub(crate) mod tui;
 pub mod types;
 pub mod typesafe;
 pub mod vertex;

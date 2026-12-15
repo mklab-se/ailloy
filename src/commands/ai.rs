@@ -2,9 +2,9 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use ailloy::config::{ALL_CAPABILITY_KEYS, Capability, Config};
-use ailloy::config_tui;
+use ailloy::config_tui::{self, AddNodeOptions, AuthChoice, DiscoverOptions, EditNodeOptions};
 
-use crate::cli::{AiCommands, AiConfigCommands, NodeCommands};
+use crate::cli::{AiCommands, AiConfigCommands, DiscoverArgs, NodeCommands, NodeFlags};
 
 pub async fn run(command: Option<AiCommands>) -> Result<()> {
     match command {
@@ -34,29 +34,72 @@ async fn run_config(command: Option<AiConfigCommands>) -> Result<()> {
             config_tui::run_interactive_config(&mut config, ALL_CAPABILITY_KEYS).await?;
             Ok(())
         }
-        Some(AiConfigCommands::AddNode) => {
-            let mut config = Config::load_global()?;
-            if let Some(name) = config_tui::add_node_interactive(&mut config).await? {
-                println!("{} Added node '{}'", "✓".green().bold(), name.bold());
-            }
+        Some(AiConfigCommands::Add {
+            provider,
+            node,
+            force,
+        }) => {
+            let mut opts = AddNodeOptions::default();
+            opts.provider = provider;
+            opts.force = force;
+            opts.key = read_key(&node)?;
+            opts.model = node.model;
+            opts.endpoint = node.endpoint;
+            opts.deployment = node.deployment;
+            opts.api_version = node.api_version;
+            opts.binary = node.binary;
+            opts.project = node.project;
+            opts.location = node.location;
+            opts.auth = node.auth;
+            opts.alias = node.alias;
+            opts.capabilities = node.capabilities;
+            opts.default_for = node.default_for;
+            opts.node_defaults = node.set;
+            config_tui::add_node(&mut Config::load_global()?, opts).await?;
             Ok(())
         }
-        Some(AiConfigCommands::EditNode { id }) => {
-            let mut config = Config::load_global()?;
-            config_tui::edit_node_interactive(&mut config, &id).await
+        Some(AiConfigCommands::Edit {
+            id,
+            node,
+            unset,
+            no_alias,
+        }) => {
+            let mut opts = EditNodeOptions::default();
+            opts.key = read_key(&node)?;
+            opts.model = node.model;
+            opts.endpoint = node.endpoint;
+            opts.deployment = node.deployment;
+            opts.api_version = node.api_version;
+            opts.binary = node.binary;
+            opts.project = node.project;
+            opts.location = node.location;
+            opts.auth = node.auth;
+            opts.alias = node.alias;
+            opts.clear_alias = no_alias;
+            opts.capabilities = node.capabilities;
+            opts.default_for = node.default_for;
+            opts.node_defaults = node.set;
+            opts.unset_node_defaults = unset;
+            config_tui::edit_node(&mut Config::load_global()?, &id, opts).await?;
+            Ok(())
         }
-        Some(AiConfigCommands::DeleteNode { id }) => run_delete_node(&id),
-        Some(AiConfigCommands::SetKey { id }) => run_set_key(&id),
+        Some(AiConfigCommands::Remove { id, yes }) => run_remove_node(&id, yes),
+        Some(AiConfigCommands::DeleteNode { id }) => run_remove_node(&id, true),
+        Some(AiConfigCommands::SetKey { id }) => run_set_key(&id).await,
         Some(AiConfigCommands::InitLocal { extends_global }) => run_init_local(extends_global),
-        Some(AiConfigCommands::SetDefault { node_name, task }) => {
-            run_set_default(&task, &node_name)
+        Some(AiConfigCommands::Default { capability, id }) => {
+            run_set_default(capability.config_key(), &id)
         }
-        Some(AiConfigCommands::ListNodes) => {
+        Some(AiConfigCommands::SetDefault { node_name, task }) => {
+            run_set_default(task.config_key(), &node_name)
+        }
+        Some(AiConfigCommands::List) => {
             let config = Config::load()?;
             config_tui::print_nodes_list(&config)
         }
-        Some(AiConfigCommands::ShowNode { id }) => run_show_node(&id),
-        Some(AiConfigCommands::Show) => super::config_cmd::run_show(),
+        Some(AiConfigCommands::Show { node: Some(id) }) => run_show_node(&id),
+        Some(AiConfigCommands::Show { node: None }) => super::config_cmd::run_show(),
+        Some(AiConfigCommands::Discover(args)) => run_discover(args).await,
         Some(AiConfigCommands::Set { key, value }) => super::config_cmd::run_set(&key, &value),
         Some(AiConfigCommands::Get { key }) => super::config_cmd::run_get(&key),
         Some(AiConfigCommands::Unset { key }) => super::config_cmd::run_unset(&key),
@@ -64,38 +107,48 @@ async fn run_config(command: Option<AiConfigCommands>) -> Result<()> {
     }
 }
 
-fn run_delete_node(id_or_alias: &str) -> Result<()> {
-    let mut config = Config::load_global()?;
-    let canonical_id = config
-        .resolve_node(id_or_alias)
-        .map(|s| s.to_string())
-        .with_context(|| format!("Node '{}' not found", id_or_alias))?;
+/// The API key piped in with `--key-stdin`, or typed unseen when stdin is the terminal.
+fn read_key(flags: &NodeFlags) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    if !flags.key_stdin {
+        return Ok(None);
+    }
+    if std::io::stdin().is_terminal() {
+        let key = config_tui::prompt_secret("API key")?;
+        return key.map(Some).context("no API key given, nothing saved");
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("failed to read the API key from stdin")?;
+    // PowerShell may put a byte order mark in front of piped text.
+    let key = line.trim_start_matches('\u{feff}').trim();
+    if key.is_empty() {
+        anyhow::bail!("--key-stdin got nothing on stdin, pipe the API key in");
+    }
+    Ok(Some(key.to_string()))
+}
 
-    config.remove_node(&canonical_id);
-    config.save()?;
-    println!(
-        "{} Removed node '{}'",
-        "✓".green().bold(),
-        canonical_id.bold()
-    );
+fn run_remove_node(id_or_alias: &str, yes: bool) -> Result<()> {
+    config_tui::remove_node(&mut Config::load_global()?, id_or_alias, yes, None)?;
     Ok(())
 }
 
 fn run_set_default(capability: &str, node_id: &str) -> Result<()> {
-    let mut config = Config::load_global()?;
-    let _: Capability = capability.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    let canonical = config
-        .resolve_node(node_id)
-        .map(|s| s.to_string())
-        .with_context(|| format!("Node '{}' not found", node_id))?;
-    config.set_default(capability, &canonical);
-    config.save()?;
-    println!(
-        "{} Default for '{}': {}",
-        "✓".green().bold(),
-        capability,
-        canonical.bold()
-    );
+    config_tui::set_default_node(&mut Config::load_global()?, capability, node_id, None)?;
+    Ok(())
+}
+
+pub async fn run_discover(args: DiscoverArgs) -> Result<()> {
+    let mut opts = DiscoverOptions::default();
+    // No source named means all of them.
+    opts.azure = args.azure && !args.all;
+    opts.local = args.local && !args.all;
+    opts.env = args.env && !args.all;
+    opts.subscription = args.subscription;
+    opts.resource = args.resource;
+    opts.add_all = args.add_all;
+    config_tui::discover(&mut Config::load_global()?, opts).await?;
     Ok(())
 }
 
@@ -134,7 +187,7 @@ pub async fn run_legacy_nodes(cmd: NodeCommands) -> Result<()> {
             let mut config = Config::load_global()?;
             config_tui::edit_node_interactive(&mut config, &id).await
         }
-        NodeCommands::Remove { id } => run_delete_node(&id),
+        NodeCommands::Remove { id } => run_remove_node(&id, true),
         NodeCommands::Default {
             capability,
             node_id,
@@ -155,32 +208,29 @@ pub async fn run_legacy_nodes(cmd: NodeCommands) -> Result<()> {
 }
 
 /// Store a node's API key in the OS keychain and switch its auth to keychain.
-fn run_set_key(id_or_alias: &str) -> Result<()> {
+async fn run_set_key(id_or_alias: &str) -> Result<()> {
+    use std::io::IsTerminal;
     let mut config = Config::load_global()?;
-    let (node_id, _) = config.get_node(id_or_alias).with_context(|| {
-        format!("unknown node '{id_or_alias}', see `ailloy ai config list-nodes`")
+    let (id, _) = config.get_node(id_or_alias).with_context(|| {
+        format!(
+            "node '{id_or_alias}' is not in the global config. Add it with `ailloy ai config add`, \
+             or if it comes from a .ailloy.yaml, change it there"
+        )
     })?;
-    let node_id = node_id.to_string();
-
-    let secret = inquire::Password::new(&format!("API key for {node_id}:"))
-        .with_display_mode(inquire::PasswordDisplayMode::Masked)
-        .without_confirmation()
-        .prompt()
-        .context("cancelled")?;
-    if secret.trim().is_empty() {
-        anyhow::bail!("empty key, nothing stored");
+    let id = id.to_string();
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "set-key asks for the key in a terminal. To pipe it in, use: \
+             ailloy ai config edit {id} --auth keychain --key-stdin"
+        );
     }
-
-    ailloy::config::set_keychain_secret(&node_id, secret.trim())?;
-    if let Some(node) = config.nodes.get_mut(&node_id) {
-        node.auth = Some(ailloy::config::Auth::Keychain(true));
-    }
-    config.save()?;
-    println!(
-        "{} key stored in the OS keychain (service 'ailloy', account '{}'); node auth set to keychain",
-        "✓".green().bold(),
-        node_id.bold()
-    );
+    let Some(key) = config_tui::prompt_secret(&format!("API key for {id}"))? else {
+        return Ok(());
+    };
+    let mut opts = EditNodeOptions::default();
+    opts.auth = Some(AuthChoice::Keychain);
+    opts.key = Some(key);
+    config_tui::edit_node(&mut config, &id, opts).await?;
     Ok(())
 }
 

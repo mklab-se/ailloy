@@ -28,21 +28,24 @@ src/
                       #   (AiNode::new, ensure_node, upsert_node, set_default_for),
                       #   keychain helpers (keychain_secret, set_keychain_secret,
                       #   delete_keychain_secret, gated on "keychain" feature)
-  config_tui.rs       # Shared config entry points (requires "config-tui" feature):
-                      #   consent helpers, enable/disable/is_ai_active, status/node
-                      #   printing, test chat, reset; add_node_interactive/
-                      #   edit_node_interactive/run_interactive_config are thin wrappers
-                      #   over the ratatui dashboard in src/tui/ (inquire flows removed)
-  tui/                # Full-screen ratatui config dashboard (requires "config-tui"):
-                      #   mod (event loop, TerminalGuard, Effect executor: Save/RunTest/
-                      #   StoreKeychain/Discover/Quit; run_single_form; az-CLI discovery
-                      #   + connectivity test run inline), app (App/Mode/Effect reducer),
-                      #   forms (Editor + NodeForm: per-provider fields, auth, capability
-                      #   toggles, to_node/from_node), ui (table/detail/form/popups),
-                      #   actions (upsert_node/delete_node/set_capability_default/
-                      #   set_node_default)
+  config_tui.rs       # Public config entry points (requires "config-tui" feature): consent
+                      #   helpers, enable/disable/is_ai_active, status/node printing, test chat,
+                      #   reset; run_interactive_config (menu), add_node/edit_node/remove_node/
+                      #   set_default_node/discover/prompt_secret + the *_interactive wrappers.
+                      #   The name predates 5.0, there is no TUI
+  config_flow.rs      # The flows behind those (private): option structs, add/edit/remove/default/
+                      #   discover/menu over a Prompter and a Store (config file + keychain; tests
+                      #   use an in-memory one)
+  node_build.rs       # Per-provider rules (private): field_rules, auth_choices, AuthChoice,
+                      #   NodeDraft -> (id, AiNode); the one place to change when a provider
+                      #   gains a field or auth method
+  node_actions.rs     # Config mutations (private): upsert/delete/replace node, keeping defaults
+                      #   and fallbacks pointing right
+  prompt.rs           # Prompter (private): line-based questions, scriptable in tests
+  program.rs          # Finds external programs (.cmd scripts on Windows) (private)
   azure_discover.rs   # Azure CLI wrappers (requires "config-tui" feature):
-                      #   list subscriptions, resources, deployments via `az` CLI
+                      #   list subscriptions, resources, deployments via `az` CLI (the *_in
+                      #   variants take a subscription), node_for_deployment
   types.rs            # Message, MessageContent (Text/Parts, untagged), ContentPart
                       #   (Text/Image/File), Role, ChatResponse, ChatOptions (incl.
                       #   response_format), ResponseFormat (JsonObject/JsonSchema +
@@ -54,7 +57,7 @@ src/
   params.rs           # Static per-capability parameter registry (no feature gate): ParamDef/
                       #   ParamKind, PARAMS table, params_for()/validate_value()/lookup(); single
                       #   source of truth for node_defaults keys, used by Client defaults
-                      #   resolution and the config TUI's Defaults editor
+                      #   resolution and `ai config --set`
   error.rs            # ClientError enum (thiserror): Http, Api, Json, NotConfigured,
                       #   BinaryNotFound, NodeNotFound, Unsupported, Other
   client.rs           # Provider trait, Client struct, ClientBuilder, create_provider_from_node(),
@@ -138,11 +141,11 @@ examples/
 ## Feature Flags
 
 - `default = ["cli", "keychain"]`: CLI binary, all CLI dependencies, and OS keychain support
-- `cli`: enables `config-tui`, clap, clap_complete, inquire, tracing-subscriber, semver, and tokio runtime features
+- `cli`: enables `config-tui`, clap, clap_complete, tracing-subscriber, semver, and tokio runtime features
 - `keychain`: OS keychain storage for API keys via the `keyring` crate (service `ailloy`, account = node ID); without it, `Auth::Keychain` nodes fail with an actionable error
-- `config-tui`: enables the ratatui config dashboard, status display, enable/disable (colored, crossterm, ratatui); consumer projects use this without pulling in clap. `inquire` is now a `cli`-only dependency (used by `ai config set-key`), not part of `config-tui`
-- Library users (pure): `ailloy = { version = "3.0", default-features = false }`
-- Library users (with TUI): `ailloy = { version = "3.0", default-features = false, features = ["config-tui"] }`
+- `config-tui`: node configuration (menu, add, edit, remove, discover), status display, enable/disable (colored, rpassword); consumer projects use this without pulling in clap. Named after the dashboard it held before 5.0
+- Library users (pure): `ailloy = { version = "5.0", default-features = false }`
+- Library users (with node configuration): `ailloy = { version = "5.0", default-features = false, features = ["config-tui"] }`
 - Library users needing keychain auth: add `"keychain"` to `features`
 - CLI users: `cargo install ailloy` (uses default features)
 
@@ -172,7 +175,7 @@ examples/
 - **Eval capability**: `Capability::Eval` (config key `eval`) with typed `Question`s (YesNo/Choice/Score/Box) answered with probabilities and a confidence. Only decision models answer eval: `typesafe` nodes (Jev) and `microsoft-foundry` nodes on a Microsoft-Decision deployment (`ProviderKind::supports_task("eval")` is true only for those two); both go through the shared System One code in `typesafe.rs` and batch every question in one request. Chat emulation was removed in 4.0 (`Calibration::SelfReported` and `EvalResponse::rationale` remain in the public API but no built-in backend sets them). Images and long context travel in `EvalOptions` through `Client::eval_with` → `Provider::evaluate_with`. An `EvalImage` is placed by writing its reference string in the state/instructions/criteria; the CLI's `--attach` puts refs under `image`/`images` in the state. Box and long context are TypeSafe-only (Microsoft-Decision rejects them before sending; it sends images without TypeSafe's opt-in header or size limits). `Client::eval_with` fills `long_context` from the node default `eval.long_context` when unset. Routing: `--node`, else `defaults.eval`; `Config::default_eval_node()` errors when unset (no chat fallback). `Capability`, `ProviderKind`, `Task`, `Question`, `Answer`, `Calibration` and `EvalResponse` are `#[non_exhaustive]` (build responses with `EvalResponse::new`; `EvalResponse`/`Usage` derive `Serialize`). `ailloy eval --questions` keeps the file's order
 - **Video generation**: `Capability::Video`/`Task::VideoGeneration` (config key `video`), implemented only for Azure OpenAI and Microsoft Foundry via the shared OpenAI-style Videos API in `video_jobs.rs` (`POST/GET/DELETE {base}/openai/v1/videos[/{id}][/content]`; the legacy `.../video/generations/jobs` surface is a 404 on current Foundry resources). Follows the same v1-vs-dated endpoint rule as chat/images: no `api_version` on the node → v1 surface with **no** `?api-version`; explicit `api_version` → append `?api-version={v}`. Create body is `{model, prompt, size:"WxH" (default 720x1280), seconds:"<string>" (default "4")}`. `seconds` is a wire **string**; sizes/durations are model-dependent (commonly 4/8/12s). The Videos API has no multi-variant field, so `--variants`/`opts.variants > 1` issues N create POSTs and returns one `VideoJob` whose `id` is the per-video ids joined with `+`; `get`/`delete` split on `+` and fan out, aggregating status (all completed → Succeeded; any failed → Failed with that video's error; else Running/Queued). `Provider::generate_video` (default method) creates a job, polls `get_video_job` (2s→10s backoff, 15-min timeout), and downloads every generation via `download_video`; video/content artifacts expire ~24h after completion; other providers return `Unsupported`
 - **Node-level default parameters**: `AiNode.node_defaults` (`defaults:` map under a node in YAML, `BTreeMap<String, String>`) holds dotted keys (`image.quality`, `video.seconds`, `chat.temperature`, `embedding.dimensions`, ...) defined in `params.rs`. Resolution order applied in the `Client` construction path (so library consumers get it for free): explicit call options > node defaults > provider defaults; explicit `*Options` structs passed to `*_with` calls are never mutated by this; merging happens where the client already knows its node
-- **Parameter registry** (`params.rs`): static `PARAMS: &[ParamDef]` table is the single source of truth for recognized `node_defaults` keys: key, capability, value shape (`ParamKind::Enum`/`UInt`/`Float`/`Size`), provider applicability, informational default. `params_for(provider, caps)` filters what's editable for a given node; `validate_value()`/`lookup()` back both request-time resolution and the TUI's Defaults editor
+- **Parameter registry** (`params.rs`): static `PARAMS: &[ParamDef]` table is the single source of truth for recognized `node_defaults` keys: key, capability, value shape (`ParamKind::Enum`/`UInt`/`Float`/`Size`), provider applicability, informational default. `params_for(provider, caps)` filters what's editable for a given node; `validate_value()`/`lookup()` back both request-time resolution and `ai config add|edit --set`
 - **Sampling guard**: all HTTP providers retry once without `temperature` when the model rejects sampling params (in both `chat` and `chat_stream`) (`is_sampling_rejection` in types.rs), covering gpt-5.x/o-series, newest Claude, Gemini 3
 - **Cost estimates**: `pricing.rs` turns `Usage` into estimated USD. Node `defaults:` keys
   `chat.price_input`/`chat.price_output`/`image.price_*`/`embedding.price_input`/
@@ -182,11 +185,11 @@ examples/
   `CostTracker` in interactive chat (`/cost`, total on exit). Update `BUILTIN_PRICES` when prices
   change (source: Azure Retail Prices API, `prices.azure.com`)
 - **Model retirements**: static prefix table in `retirement.rs`; `ailloy ai status` warns on configured models with scheduled/past retirement dates and suggests replacements
-- **Interactive config TUI**: `ailloy ai config` opens a full-screen ratatui dashboard (`src/tui/`): a two-pane node table + detail view with keys `a`/`e`/`x`/`d`/`k`/`t` (add/edit/delete/set-default/keychain/test); a provider-selector form with dynamic per-provider fields and capability toggles (`ProviderKind::supported_capabilities()` constrains them). All state lives in `app::App` with a pure reducer returning `Effect`s executed by the event loop in `tui::mod`. `config_tui.rs` keeps the stable non-UI API (status/print/consent/test) plus thin wrappers over the dashboard
-- **Discovery**: `discover.rs` library provides `discover_env_keys()`, `discover_local()`, `discover_ollama()` returning data only; Azure/Foundry discovery is in `azure_discover.rs` (library level, gated on `config-tui`), driven inline by the dashboard's add-node `[ Discover via az CLI ]` action behind a consent modal
+- **Configuration commands**: `ailloy ai config add|edit|remove|list|show|default|discover`, and a numbered menu for bare `ailloy ai config`. Everything is a flag first; on a terminal the rest is asked for as plain lines (never raw mode or key events, which broke in PowerShell), elsewhere a missing value is an error naming the flag. `add` with everything required asks nothing. Flows work on a copy of the config and save once everything checked out. API keys come from a hidden prompt or `--key-stdin`, never a flag value. The clap layer (`cli.rs`, `commands/ai.rs`) only fills `AddNodeOptions`/`EditNodeOptions`/`DiscoverOptions`, so dependent tools can offer the same
+- **Discovery**: `discover.rs` library provides `discover_env_keys()`, `discover_local()`, `discover_ollama()` returning data only; Azure/Foundry discovery is in `azure_discover.rs` (library level, gated on `config-tui`), driven by `config_flow::discover_with` and the guided add, after the user's consent
 - **Local config**: the closest `.ailloy.yaml` in current or parent directories replaces the global config; with `extends: global` it is merged over it instead (nodes/defaults merge). Consents are always global-only
 - **CLI tool consent**: `consents` map in config tracks user permission for external tools (`azure-cli`, `gcloud-cli`); security decisions use global config only (not overridable by local `.ailloy.yaml`)
-- **Azure auto-discovery**: `azure_discover.rs` wraps `az` CLI for subscription/resource/deployment listing; discovers both `kind=='OpenAI'` and `kind=='AIServices'` resources; the `ailloy ai config` dashboard uses it when the user consents
+- **Azure auto-discovery**: `azure_discover.rs` wraps `az` CLI for subscription/resource/deployment listing; discovers both `kind=='OpenAI'` and `kind=='AIServices'` resources; `ailloy ai config discover` and the guided add use it when the user consents, and never run `az account set`
 - **Blocking wrapper**: `blocking::Client` with internal `tokio::runtime::Builder::new_current_thread()`, mirrors async Client API
 - **Conversation**: `Conversation` struct with pluggable `ChatHistory` trait and `InMemoryHistory` default
 - CLI built with `clap` derive macros + `clap_complete` for shell completions
@@ -196,7 +199,6 @@ examples/
 - Async runtime: `tokio`
 - Logging: `tracing` + `tracing-subscriber` (CLI only) with `-v`/`-vv` verbosity levels
 - Colored output via `colored` crate (respects `--no-color`)
-- Interactive prompts via `inquire` are `cli`-only now (backs `ai config set-key`'s key prompt); the config dashboard itself is ratatui/crossterm, gated on `config-tui`
 - Error handling: `anyhow` for CLI commands, `thiserror` for `ClientError` in library code. **All error messages must be actionable**: tell the user what went wrong, what resource/config is involved, and what to do next (e.g. "run 'az login'", "run 'ailloy config'"). Never show raw API errors like "Resource not found" without context.
 - Config: `~/.config/ailloy/config.yaml` (via `dirs::config_dir()`)
 - Update checker: background task, cached at `~/.cache/ailloy/`, skip with `AILLOY_NO_UPDATE_CHECK=1`

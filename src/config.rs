@@ -559,7 +559,7 @@ pub const ALL_TASKS: &[(&str, &str)] = ALL_CAPABILITIES;
 /// Every capability key, in display order (chat, image, video, embedding, eval).
 ///
 /// Single source of truth for call sites that need "all capabilities" (e.g.
-/// `ailloy ai status`, the interactive config wizard) so the list can never
+/// `ailloy ai status`, the config menu) so the list can never
 /// drift and silently drop a capability again.
 pub const ALL_CAPABILITY_KEYS: &[&str] = &["chat", "image", "video", "embedding", "eval"];
 

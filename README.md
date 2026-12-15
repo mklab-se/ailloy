@@ -77,7 +77,7 @@ Add Ailloy to your project without CLI dependencies:
 
 ```toml
 [dependencies]
-ailloy = { version = "4.0", default-features = false }
+ailloy = { version = "5.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 anyhow = "1"
 ```
@@ -306,12 +306,32 @@ Configure your nodes:
 ailloy ai config
 ```
 
-This opens a full-screen dashboard: a node table on the left, and connection
-info, capabilities, and per-node parameter defaults for the selected node on
-the right. Keys: `↑`/`↓`/`j` navigate, `Tab` switch focus, `Enter` edit a
-default, `a` add a node, `e` edit, `x` delete, `d` set as the capability
-default, `k` store a keychain key, `t` test connectivity, `q`/`Esc` quit.
-Without a TTY it falls back to printing status.
+That shows your nodes and a numbered menu: add, edit, remove, set a default, discover, test. Every
+question is a plain line answered with typed text and Enter, so it works the same in bash, zsh,
+fish, PowerShell and over SSH. Or go straight to what you want:
+
+```bash
+# Everything in one command, no questions
+ailloy ai config add anthropic --model claude-sonnet-5-5
+ailloy ai config add azure-openai --endpoint https://my.openai.azure.com \
+  --deployment gpt-6.1 --auth azure-cli --alias fast --default chat
+
+# Guided: asks for whatever you leave out
+ailloy ai config add
+ailloy ai config add azure-openai      # can find your deployments with the Azure CLI
+
+# Find everything you already have access to (Azure CLI login, Ollama, local agents, API keys
+# in the environment) and pick what to add
+ailloy ai config discover
+
+# Change and remove
+ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+ailloy ai config edit fast             # walks every field, Enter keeps a value
+ailloy ai config remove fast
+```
+
+In scripts nothing is ever asked: a missing value is an error that names the flag. API keys are
+never flag values, pipe them in with `--key-stdin`.
 
 Use it directly:
 
@@ -610,8 +630,8 @@ under a node in YAML (`AiNode.node_defaults` in Rust), keyed by capability, e.g.
 `embedding.dimensions`. Resolution order is explicit call options > node
 defaults > provider defaults, so passing an explicit `ImageOptions`/`ChatOptions`
 always wins. The full set of recognized keys, their value shapes, and which
-providers accept them live in `src/params.rs` (also drives the `ailloy ai config`
-dashboard's Defaults editor, see below).
+providers accept them live in `src/params.rs`. Set them with
+`ailloy ai config edit <node> --set image.quality=high` and remove them with `--unset image.quality`.
 
 ### Cost estimates
 
@@ -647,12 +667,15 @@ It is an estimate (list prices, no discounts or cached-input rates), not an invo
 | `ailloy embed <text>` | Generate embeddings |
 | `ailloy eval <input> --yes-no <question>` | Typed evaluation: yes/no, choice, score (exit 0 pass, 1 fail, 4 unsure) |
 | `ailloy ai` | Show AI status (includes model retirement warnings) |
-| `ailloy ai config` | Full-screen node configuration dashboard (TUI) |
-| `ailloy ai config list-nodes` | List configured AI nodes |
-| `ailloy ai config add-node` | Add a new AI node interactively |
+| `ailloy ai config` | Configure nodes from a numbered menu |
+| `ailloy ai config add [provider]` | Add a node, from flags or by answering questions |
+| `ailloy ai config edit <node>` | Change a node, from flags or by answering questions |
+| `ailloy ai config remove <node>` | Remove a node (`--yes` skips the question) |
+| `ailloy ai config discover` | Find models you have access to and pick which to add |
+| `ailloy ai config list` | List configured AI nodes |
 | `ailloy ai config set-key <id>` | Store a node's API key in the OS keychain |
-| `ailloy ai config show` | Display current configuration |
-| `ailloy ai config set-default <id> --task <cap>` | Set the default node for a capability |
+| `ailloy ai config show [node]` | Show a node, or the whole configuration |
+| `ailloy ai config default <capability> <node>` | Set the default node for a capability |
 | `ailloy ai test` | Test AI connectivity |
 | `ailloy ai test --all` | Ping every configured node with latency (exit 1 on failures) |
 | `ailloy ai enable` / `disable` | Toggle AI features |
@@ -686,28 +709,28 @@ Ailloy uses feature flags to keep the library lean:
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `cli` | Yes | CLI binary and all dependencies (clap, clap_complete, inquire, colored, crossterm, ratatui, etc.) |
+| `cli` | Yes | CLI binary and all dependencies (clap, clap_complete, colored, rpassword, etc.) |
 | `keychain` | Yes | OS keychain storage for API keys (keyring) |
-| `config-tui` | No* | Full-screen ratatui config dashboard, status display, enable/disable (colored, crossterm, ratatui) |
+| `config-tui` | No* | Node configuration (menu, add, edit, remove, discover), status display, enable/disable (colored, rpassword) |
 
-\* `config-tui` is automatically included when `cli` is enabled. `inquire` is a `cli`-only dependency (used by `ai config set-key`'s key prompt), so it is not pulled in by `config-tui` alone.
+\* `config-tui` is automatically included when `cli` is enabled. It is named after the full-screen dashboard it held before 5.0.
 
-Library users should disable default features. To get the interactive config dashboard without the full CLI:
+Library users should disable default features. To offer node configuration in your own tool without the full CLI:
 
 ```toml
-ailloy = { version = "4.0", default-features = false, features = ["config-tui"] }
+ailloy = { version = "5.0", default-features = false, features = ["config-tui"] }
 ```
 
-For a pure library with no TUI deps:
+For a pure library with no terminal dependencies:
 
 ```toml
-ailloy = { version = "4.0", default-features = false }
+ailloy = { version = "5.0", default-features = false }
 ```
 
 Add `keychain` to either of the above to read `auth: keychain` nodes without the CLI:
 
 ```toml
-ailloy = { version = "4.0", default-features = false, features = ["keychain"] }
+ailloy = { version = "5.0", default-features = false, features = ["keychain"] }
 ```
 
 ## Development

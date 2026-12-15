@@ -296,7 +296,7 @@ impl FoundryClient {
                 Ok(("Authorization", format!("Bearer {}", token)))
             }
             AzureAuth::AzureCli => {
-                let output = tokio::process::Command::new("az")
+                let output = tokio::process::Command::new(crate::program::resolve("az"))
                     .args([
                         "account",
                         "get-access-token",

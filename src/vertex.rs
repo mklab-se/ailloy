@@ -195,7 +195,7 @@ impl VertexAiClient {
     }
 
     async fn get_access_token() -> Result<String> {
-        let output = tokio::process::Command::new("gcloud")
+        let output = tokio::process::Command::new(crate::program::resolve("gcloud"))
             .args(["auth", "print-access-token"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

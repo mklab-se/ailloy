@@ -1,15 +1,17 @@
 //! Shared configuration entry points for ailloy and consumer projects.
 //!
-//! Gated behind the `config-tui` feature. The interactive configuration UI is
-//! the full-screen ratatui dashboard in [`crate::tui`]; this module keeps the
-//! stable public surface consumer tools depend on: enable/disable, status and
-//! node printing, connectivity testing, consent helpers, and thin wrappers that
-//! launch the dashboard or a single add/edit-node form.
+//! Gated behind the `config-tui` feature. Enable/disable, status and node printing, connectivity
+//! testing, consent helpers, and the commands to add, edit, remove and discover nodes.
+//!
+//! The feature and module are named after the full-screen dashboard that was here before 5.0.
+//! Today everything is plain lines of text, see [`run_interactive_config`].
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 
 use crate::config::{ALL_CAPABILITIES, AiNode, Auth, Capability, Config};
+use crate::config_flow::{self, SystemStore};
+use crate::prompt::Prompter;
 
 // ---------------------------------------------------------------------------
 // Consent
@@ -31,11 +33,7 @@ pub fn check_consent(config: &Config, key: &str) -> Option<bool> {
     config.consents.get(key).copied()
 }
 
-/// Prompt the user for consent to use an external CLI tool (non-TUI, stdin).
-///
-/// The interactive dashboard gates discovery consent with its own modal; this
-/// stdin-based prompt is the fallback for consumer tools calling
-/// [`ensure_consent`] outside a full-screen UI.
+/// Prompt the user for consent to use an external CLI tool.
 pub fn prompt_consent(tool_name: &str, description: &str) -> Result<ConsentResult> {
     use std::io::{self, Write};
 
@@ -252,6 +250,9 @@ pub fn print_node_info(id: &str, node: &AiNode, config: &Config) {
         Some(Auth::ManagedIdentity(_)) => println!("  {} managed_identity", "Auth:".dimmed()),
         None => {}
     }
+    for (key, value) in node.node_defaults.iter().flatten() {
+        println!("  {} {key}={value}", "Parameter:".dimmed());
+    }
 
     // Show if this node is a default for any capability
     for (cap, default_id) in &config.defaults {
@@ -265,7 +266,7 @@ pub fn print_node_info(id: &str, node: &AiNode, config: &Config) {
 pub fn print_nodes_list(config: &Config) -> Result<()> {
     if config.nodes.is_empty() {
         println!("{}", "No nodes configured.".dimmed());
-        println!("Run {} to add one.", "'ai config'".bold());
+        println!("Run {} to add one.", "'ai config add'".bold());
         println!();
         println!("{}", "Available Provider Types".bold());
         println!();
@@ -288,8 +289,24 @@ pub fn print_nodes_list(config: &Config) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}", "Configured Nodes".bold());
-    println!();
+    print!("{}", nodes_table(config));
+    Ok(())
+}
+
+/// The configured nodes as text, grouped by capability.
+pub(crate) fn nodes_table(config: &Config) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    macro_rules! line {
+        ($($arg:tt)*) => {
+            // Writing to a string cannot fail.
+            let _ = writeln!(out, $($arg)*);
+        };
+    }
+
+    line!("{}", "Configured Nodes".bold());
+    line!();
 
     for &(cap_key, cap_label) in ALL_CAPABILITIES {
         let default_id = config.defaults.get(cap_key);
@@ -300,7 +317,7 @@ pub fn print_nodes_list(config: &Config) -> Result<()> {
             continue;
         }
 
-        println!("  {} {}", cap_label.bold(), "Nodes:".dimmed());
+        line!("  {} {}", cap_label.bold(), "Nodes:".dimmed());
 
         for (id, node) in &nodes {
             let is_default = default_id.is_some_and(|d| d == *id);
@@ -315,7 +332,7 @@ pub fn print_nodes_list(config: &Config) -> Result<()> {
                 .map(|a| format!(" [{}]", a))
                 .unwrap_or_default();
 
-            println!(
+            line!(
                 "    {} ({}, {}){}{}",
                 id.bold(),
                 node.provider.to_string().dimmed(),
@@ -324,7 +341,7 @@ pub fn print_nodes_list(config: &Config) -> Result<()> {
                 marker,
             );
         }
-        println!();
+        line!();
     }
 
     // Show nodes that don't match any capability
@@ -334,19 +351,19 @@ pub fn print_nodes_list(config: &Config) -> Result<()> {
         .filter(|(_, n)| n.capabilities.is_empty())
         .collect();
     if !uncategorized.is_empty() {
-        println!("  {} {}", "Uncategorized".bold(), "Nodes:".dimmed());
+        line!("  {} {}", "Uncategorized".bold(), "Nodes:".dimmed());
         for (id, node) in &uncategorized {
-            println!(
+            line!(
                 "    {} ({}, {})",
                 id.bold(),
                 node.provider.to_string().dimmed(),
                 node.detail(),
             );
         }
-        println!();
+        line!();
     }
 
-    Ok(())
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +389,7 @@ pub async fn run_test_chat(app_name: &str, message: Option<String>) -> Result<()
 
     println!("{}", format!("Testing chat with {}...", node_id).dimmed());
 
-    let client = crate::client::Client::from_node(node)?;
+    let client = crate::client::Client::for_config_node(node_id, node)?;
     let response = client.chat(&[crate::types::Message::user(&msg)]).await?;
 
     println!("{} {}", "✓".green().bold(), response.content);
@@ -412,49 +429,154 @@ fn stdin_confirm(message: &str) -> Result<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// Interactive configuration (ratatui dashboard)
+// Configuration
 // ---------------------------------------------------------------------------
 
-/// Launch the interactive configuration dashboard.
+pub use crate::config_flow::{AddNodeOptions, DiscoverOptions, EditNodeOptions};
+pub use crate::node_build::AuthChoice;
+
+/// Let the user configure nodes from a numbered menu: add, edit, remove, set defaults,
+/// discover and test.
 ///
-/// On a TTY this opens the full-screen ratatui dashboard (which loads and saves
-/// the global config itself). Without a TTY it prints the current status and
-/// exits. Returns `false`: the dashboard persists its own changes, so the
-/// caller has nothing further to save.
+/// Questions are plain lines of text, answered with typed text and Enter, so it works in every
+/// shell and terminal. Without a terminal it prints the current status and exits.
+///
+/// It loads and saves the global config itself. Returns `false`: the caller has nothing further
+/// to save.
 pub async fn run_interactive_config(
     config: &mut Config,
     capability_columns: &[&str],
 ) -> Result<bool> {
-    use std::io::IsTerminal;
-
-    // The dashboard operates on the global config directly; the passed-in
-    // config is not used (kept for backward-compatible signature).
+    // Kept for the stable signature.
     let _ = config;
 
-    if std::io::stdout().is_terminal() {
-        crate::tui::run("ailloy").await?;
-    } else {
+    let mut p = Prompter::stdio();
+    if !p.is_interactive() {
         print_ai_status("ailloy", capability_columns)?;
+        println!("\nConfigure with: ailloy ai config add | edit | remove | discover");
+        return Ok(false);
     }
+    if let Ok(effective) = Config::load()
+        && effective.source != crate::config::ConfigSource::Global
+    {
+        println!(
+            "Note: this folder uses its own config ({}). The menu edits the global one.",
+            effective.source
+        );
+    }
+    let mut global = Config::load_global()?;
+    config_flow::menu_with(&mut global, &mut p, &mut SystemStore).await?;
     Ok(false)
 }
 
-/// Add a node interactively via a single ratatui add-node form.
+/// Add a node by asking for everything, and save the config.
 ///
-/// Returns the saved node id, or `None` if the user cancelled.
+/// Returns the node id, or `None` if the user cancelled. Needs a terminal. See [`add_node`] to
+/// pass in what is already known.
 pub async fn add_node_interactive(config: &mut Config) -> Result<Option<String>> {
-    crate::tui::run_single_form("ailloy", config, None).await
+    add_node(config, AddNodeOptions::default()).await
 }
 
-/// Edit an existing node interactively via a single ratatui edit-node form.
+/// Edit a node by asking about every field, and save the config. Needs a terminal. See
+/// [`edit_node`] to pass in the changes.
 pub async fn edit_node_interactive(config: &mut Config, id_or_alias: &str) -> Result<()> {
-    let canonical_id = config
-        .resolve_node(id_or_alias)
-        .map(|s| s.to_string())
-        .with_context(|| format!("Node '{}' not found", id_or_alias))?;
-
-    crate::tui::run_single_form("ailloy", config, Some(canonical_id)).await?;
+    edit_node(config, id_or_alias, EditNodeOptions::default()).await?;
     Ok(())
+}
+
+/// Add a node and save `config` as the global config.
+///
+/// When `opts` has the provider and everything it requires, nothing is asked. Otherwise the rest
+/// is asked for on a terminal, and elsewhere an error lists the missing flags (`--endpoint` and
+/// so on), so offer options under those names. Nothing changes on an error.
+///
+/// Returns the node id, or `None` if the user cancelled.
+///
+/// ```no_run
+/// use ailloy::config::{Config, ProviderKind};
+/// use ailloy::config_tui::{AddNodeOptions, add_node};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let mut opts = AddNodeOptions::default();
+/// opts.provider = Some(ProviderKind::Anthropic);
+/// opts.model = Some("claude-sonnet-5-5".into());
+/// opts.command_prefix = Some("my-tool ai config".into());
+/// let id = add_node(&mut Config::load_global()?, opts).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn add_node(config: &mut Config, opts: AddNodeOptions) -> Result<Option<String>> {
+    config_flow::add_node_with(config, opts, &mut Prompter::stdio(), &mut SystemStore).await
+}
+
+/// Change a node and save `config` as the global config.
+///
+/// With nothing set in `opts`, every field is asked for on a terminal. A node whose id came from
+/// its model, deployment or agent is renamed when that changes; defaults, fallbacks and an API
+/// key in the OS keychain follow. Nothing changes on an error.
+///
+/// Returns the node id after the change, or `None` if the user cancelled.
+pub async fn edit_node(
+    config: &mut Config,
+    id_or_alias: &str,
+    opts: EditNodeOptions,
+) -> Result<Option<String>> {
+    let mut p = Prompter::stdio();
+    config_flow::edit_node_with(config, id_or_alias, opts, &mut p, &mut SystemStore).await
+}
+
+/// Remove a node, with the defaults and fallbacks that named it, and save `config` as the global
+/// config. Asks first unless `yes`. Returns `false` if the user declined.
+///
+/// `command_prefix` is the command that leads here, for hints, like `my-tool ai config`. `None`
+/// means `ailloy ai config`.
+pub fn remove_node(
+    config: &mut Config,
+    id_or_alias: &str,
+    yes: bool,
+    command_prefix: Option<&str>,
+) -> Result<bool> {
+    let prefix = command_prefix.unwrap_or(config_flow::DEFAULT_PREFIX);
+    let mut p = Prompter::stdio();
+    config_flow::remove_node_with(config, id_or_alias, yes, prefix, &mut p, &mut SystemStore)
+}
+
+/// Make a node the default for a capability (`chat`, `image`, ...) it has, and save `config` as
+/// the global config. Returns the node id.
+///
+/// `command_prefix` is the command that leads here, for hints, like `my-tool ai config`. `None`
+/// means `ailloy ai config`.
+pub fn set_default_node(
+    config: &mut Config,
+    capability: &str,
+    id_or_alias: &str,
+    command_prefix: Option<&str>,
+) -> Result<String> {
+    let prefix = command_prefix.unwrap_or(config_flow::DEFAULT_PREFIX);
+    let mut p = Prompter::stdio();
+    config_flow::set_default_with(
+        config,
+        capability,
+        id_or_alias,
+        prefix,
+        &mut p,
+        &mut SystemStore,
+    )
+}
+
+/// Look for models the user already has access to, let them pick, and save `config` as the
+/// global config. Returns the ids of the added nodes. Existing nodes are never changed.
+///
+/// Azure is only looked into with the user's consent, which is remembered.
+pub async fn discover(config: &mut Config, opts: DiscoverOptions) -> Result<Vec<String>> {
+    config_flow::discover_with(config, opts, &mut Prompter::stdio(), &mut SystemStore).await
+}
+
+/// Ask for a secret on the terminal without showing it. `None` if the user cancelled.
+pub fn prompt_secret(label: &str) -> Result<Option<String>> {
+    let mut p = Prompter::stdio();
+    let secret = p.secret(label);
+    config_flow::unless_cancelled(secret, &mut p)
 }
 
 // ---------------------------------------------------------------------------
@@ -492,5 +614,15 @@ mod tests {
         assert!(ensure_consent(&mut config, "azure-cli", "az", "discover").unwrap());
         config.consents.insert("azure-cli".to_string(), false);
         assert!(!ensure_consent(&mut config, "azure-cli", "az", "discover").unwrap());
+    }
+
+    #[test]
+    fn interactive_futures_can_be_spawned() {
+        fn assert_send<T: Send>(_: T) {}
+        let mut config = Config::default();
+        assert_send(run_interactive_config(&mut config, &[]));
+        assert_send(add_node_interactive(&mut config));
+        assert_send(edit_node_interactive(&mut config, "x"));
+        assert_send(discover(&mut config, DiscoverOptions::default()));
     }
 }

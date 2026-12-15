@@ -324,27 +324,27 @@ defaults:
 **Threshold guidance.** Answers vary slightly between runs. Jev is mostly
 identical run to run (TypeSafe's cookbook measured a std dev of 0 to about
 0.008). Keep gates away from typical values. Batching is free: all questions
-go in one request. In the config dashboard the node table has a `Q` column for
-the eval capability.
+go in one request.
 
 ### AI Management
 
 ```
 ailloy ai                     # Show AI status
 ailloy ai status              # Show AI status (same as above)
-ailloy ai config              # Interactive configuration dashboard (TUI)
-ailloy ai config add-node     # Add a new AI node (single add-node form)
-ailloy ai config edit-node ID # Edit an existing node (single edit form)
-ailloy ai config delete-node ID  # Delete a node
-ailloy ai config list-nodes   # List all configured nodes
-ailloy ai config show-node ID # Show node details
+ailloy ai config              # Configure nodes from a numbered menu
+ailloy ai config add [PROVIDER] [FLAGS]   # Add a node
+ailloy ai config edit NODE [FLAGS]        # Change a node
+ailloy ai config remove NODE [--yes]      # Remove a node
+ailloy ai config discover     # Find models and pick which to add
+ailloy ai config list         # List all configured nodes
+ailloy ai config default CAPABILITY NODE  # Set default node
+ailloy ai config show NODE    # Show node details
 ailloy ai config show         # Show full configuration
 ailloy ai config set KEY VAL  # Set a config value (dot notation)
 ailloy ai config get KEY      # Get a config value
 ailloy ai config unset KEY    # Remove a config value
 ailloy ai config set-key ID   # Store a node's API key in the OS keychain
                               #   (switches the node's auth to keychain)
-ailloy ai config set-default NODE --task CAPABILITY  # Set default node
 ailloy ai config reset        # Reset all configuration
 ailloy ai test [MESSAGE]      # Test AI connectivity
 ailloy ai test --all          # Ping every configured node (chat/embedding)
@@ -356,37 +356,53 @@ ailloy ai skill --emit        # Output skill markdown
 ailloy ai skill --reference   # Output this reference
 ```
 
-#### Configuration dashboard
+The old names `add-node`, `edit-node`, `delete-node`, `list-nodes`, `show-node` and
+`set-default NODE --task CAPABILITY` still work. `delete-node` removes without asking.
 
-`ailloy ai config` opens a full-screen ratatui dashboard (on a TTY; without one
-it prints status and exits). It edits the **global** config and saves changes
-immediately. A two-pane layout shows the node table on the left and the selected
-node's connection, capabilities, and per-node parameter defaults on the right.
+#### Configuring nodes
 
-Keys (Browse):
+All of these edit the **global** config. Questions are plain lines of text answered with typed
+text and Enter, and only on a terminal. Without one, a missing value is an error (exit 1) naming
+the flag, so scripts and agents should pass flags:
 
-| Key | Action |
-|-----|--------|
-| `↑`/`↓`, `j` | Move selection / scroll the detail pane |
-| `Tab` | Toggle focus between the node list and detail pane |
-| `Enter` | Edit the highlighted per-node default (detail pane) |
-| `a` | Add a node (opens the add-node form) |
-| `e` | Edit the selected node |
-| `x` | Delete the selected node (asks to confirm) |
-| `d` | Set the selected node as the default for one of its capabilities |
-| `k` | Store an API key in the OS keychain for the selected node |
-| `t` | Run a one-line chat connectivity test against the selected node |
-| `q`/`Esc` | Quit |
+```bash
+ailloy ai config add openai --model gpt-6.1
+ailloy ai config add azure-openai --endpoint https://my.openai.azure.com --deployment gpt-6.1 \
+  --auth azure-cli --alias fast --default chat
+echo "$KEY" | ailloy ai config add openai --model gpt-6.1 --auth keychain --key-stdin
+ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+ailloy ai config remove fast --yes
+ailloy ai config discover --azure --resource my-resource --add-all
+```
 
-The add/edit form starts with a provider selector, then provider-specific fields
-(model, endpoint, deployment, api_version, project/location, or agent binary), an
-auth selector (`env`/`api_key`/`keychain`/`azure_cli`/`gcloud_cli` as applicable),
-an optional alias, and capability toggles. In the form: `↑`/`↓` move between
-fields, `←`/`→` change a selector, `Space` toggles a capability, `Ctrl+S` (or the
-`[ Save ]` action) commits, and `Esc` cancels. For Azure OpenAI and Microsoft
-Foundry, a `[ Discover via Azure CLI ]` action lists your subscriptions, resources,
-and deployments via the Azure CLI (after a one-time consent prompt) and prefills
-the form. A connectivity test blocks the UI briefly while it runs.
+| Provider | Required | Optional | `--auth` (first is the default) |
+|----------|----------|----------|---------------------------------|
+| `openai` | `--model` | `--endpoint` | `env`, `keychain`, `api-key` |
+| `anthropic` | `--model` | | `env`, `keychain`, `api-key` |
+| `azure-openai` | `--endpoint`, `--deployment` | `--api-version` | `azure-cli`, `keychain`, `api-key`, `managed-identity` |
+| `microsoft-foundry` | `--endpoint`, `--model` (the deployment's name) | `--api-version` | `azure-cli`, `keychain`, `api-key`, `managed-identity` |
+| `vertex-ai` | `--project`, `--model` | `--location` | `gcloud-cli` |
+| `ollama` | `--model` | `--endpoint` | |
+| `local-agent` | `--binary claude\|codex\|copilot` | | |
+| `typesafe` | | `--model`, `--endpoint` | `env`, `keychain`, `api-key` |
+
+| Flag | Meaning |
+|------|---------|
+| `--alias NAME` | Short name for the node (`edit --no-alias` removes it) |
+| `--capability CAP` | What the node can do, repeatable or comma-separated. Left out on `add`, it follows from the model name. On `edit` it replaces the list |
+| `--default CAP` | Make it the default for a capability |
+| `--set KEY=VALUE` | Set a default parameter (`edit --unset KEY` removes one) |
+| `--key-stdin` | Read the API key from stdin. There is no flag that takes the key itself |
+| `--force` | `add` only: replace a node that already exists |
+
+Changing the model, deployment or agent renames the node. Defaults, fallbacks and a key in the OS
+keychain follow. A new node becomes the default for its capabilities that have none yet.
+
+`discover` looks for deployments through the Azure CLI's login (`--azure`, narrowed with
+`--subscription` and `--resource`), local agents and Ollama models (`--local`), and API keys in
+the environment (`--env`); everywhere when none is given. It lists what it finds and lets the user
+pick. Without a terminal it only lists, or adds everything new with `--add-all`. Existing nodes
+are never changed. The Azure CLI is used only after the user agreed to it once in a terminal.
 
 ### Global Flags
 
@@ -404,11 +420,12 @@ Two modes:
   covering commands, flag names, and known flag values (e.g. `image --quality`
   completes low/medium/high/auto/hd/standard).
 - **Dynamic** (recommended): register ailloy's built-in completer so `--node`
-  and node-id positionals (`ai config set-default|edit-node|delete-node|show-node|set-key`)
+  and node-id positionals (`ai config edit|remove|show|default|set-key`)
   complete from your configured nodes, each annotated with its provider and
   model. New nodes appear immediately, no regeneration:
   - zsh: `source <(COMPLETE=zsh ailloy)` in `~/.zshrc`
   - bash: `source <(COMPLETE=bash ailloy)` in `~/.bashrc`
+  - PowerShell: see INSTALL.md
   - fish: `COMPLETE=fish ailloy | source`
 
 See INSTALL.md for the full setup.
@@ -510,8 +527,8 @@ fails over; `Client::with_node` never does; `Client::on_failover` and
 Each node may carry a `defaults:` map of parameter values that are applied
 whenever a call does not set that parameter explicitly. Resolution order is
 always: explicit flag/option > node default > provider default. Values are
-strings in YAML. Edit them in the `ailloy ai config` dashboard (Detail pane →
-Enter) or directly in the YAML.
+strings in YAML. Set them with `ailloy ai config edit NODE --set image.quality=high`,
+remove them with `--unset image.quality`, or edit the YAML directly.
 
 | Key | Values | Applies to |
 |-----|--------|------------|
@@ -573,6 +590,7 @@ use (e.g., `--node gpt` instead of `--node openai/gpt-5.4-mini`).
 - `keychain` -- reads API key from the OS keychain (service `ailloy`, account =
   node ID); store with `ailloy ai config set-key <node>`
 - `azure_cli` -- uses `az` CLI for Azure authentication
+- `managed_identity` -- uses the managed identity of the Azure resource the process runs on
 - `gcloud_cli` -- uses `gcloud` CLI for Google Cloud authentication
 
 ## Common Workflows
@@ -580,7 +598,9 @@ use (e.g., `--node gpt` instead of `--node openai/gpt-5.4-mini`).
 ### First-time setup
 
 ```bash
-ailloy ai config          # Interactive wizard guides through provider setup
+ailloy ai config discover # Find models you have access to and pick which to add
+ailloy ai config add      # Add one by answering questions
+ailloy ai config add anthropic --model claude-sonnet-5-5   # Or in one command
 ```
 
 ### Quick chat
@@ -640,5 +660,5 @@ ailloy ai test      # Send a test message to verify connectivity
 ### Switch providers
 
 ```bash
-ailloy ai config set-default ollama/llama3 --task chat
+ailloy ai config default chat ollama/llama3
 ```

@@ -1,4 +1,8 @@
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
+
+use ailloy::config::{ALL_CAPABILITY_KEYS, Capability, ProviderKind};
+use ailloy::config_tui::AuthChoice;
 
 #[derive(Parser)]
 #[command(
@@ -18,8 +22,9 @@ Examples:
   ailloy video \"Waves on a beach\" -o waves.mp4
   ailloy embed \"some text\"
 
-  # Configure providers (dashboard)
+  # Configure providers: a menu, or directly
   ailloy ai config
+  ailloy ai config add anthropic --model claude-sonnet-5-5
 
 Run 'ailloy <command> --help' for command-specific examples."
 )]
@@ -89,7 +94,7 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum AiCommands {
-    /// Configure AI nodes and settings
+    /// Configure AI nodes and settings (a menu when run without a subcommand)
     Config {
         #[command(subcommand)]
         command: Option<AiConfigCommands>,
@@ -126,24 +131,202 @@ pub enum AiCommands {
     },
 }
 
+/// The names `ailloy ai config add` takes.
+const PROVIDERS: &[&str] = &[
+    "openai",
+    "anthropic",
+    "azure-openai",
+    "microsoft-foundry",
+    "vertex-ai",
+    "ollama",
+    "local-agent",
+    "typesafe",
+];
+
+/// A parser that offers `names` and turns the picked one into a `T`.
+fn one_of<T>(names: impl IntoIterator<Item = &'static str>) -> impl TypedValueParser<Value = T>
+where
+    T: std::str::FromStr<Err = String> + Clone + Send + Sync + 'static,
+{
+    PossibleValuesParser::new(names).try_map(|name| name.parse::<T>())
+}
+
+fn capability() -> impl TypedValueParser<Value = Capability> {
+    one_of(ALL_CAPABILITY_KEYS.iter().copied())
+}
+
+fn parse_set_pair(pair: &str) -> Result<(String, String), String> {
+    match pair.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => {
+            Ok((key.trim().to_string(), value.trim().to_string()))
+        }
+        _ => Err("expected KEY=VALUE, like image.quality=high".to_string()),
+    }
+}
+
+/// What describes a node, for `add` and `edit`.
+#[derive(clap::Args, Debug, Default)]
+pub struct NodeFlags {
+    /// Model name (for Microsoft Foundry: the deployment's name)
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Endpoint URL
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+
+    /// Deployment name (Azure OpenAI)
+    #[arg(long)]
+    pub deployment: Option<String>,
+
+    /// Dated API version, for the legacy Azure APIs only
+    #[arg(long, value_name = "VERSION")]
+    pub api_version: Option<String>,
+
+    /// Local agent to run: claude, codex or copilot
+    #[arg(long, value_name = "AGENT")]
+    pub binary: Option<String>,
+
+    /// Google Cloud project (Vertex AI)
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Google Cloud location (Vertex AI)
+    #[arg(long)]
+    pub location: Option<String>,
+
+    /// How to authenticate
+    #[arg(long, value_name = "METHOD",
+        value_parser = one_of::<AuthChoice>(AuthChoice::ALL.iter().map(|a| a.name())))]
+    pub auth: Option<AuthChoice>,
+
+    /// Read the API key from stdin (for --auth keychain or api-key)
+    #[arg(long)]
+    pub key_stdin: bool,
+
+    /// Short name to use instead of the node ID
+    #[arg(long)]
+    pub alias: Option<String>,
+
+    /// What the node can do (repeatable or comma-separated)
+    #[arg(long = "capability", value_name = "CAPABILITY", value_delimiter = ',',
+        value_parser = capability())]
+    pub capabilities: Vec<Capability>,
+
+    /// Make it the default for a capability (repeatable or comma-separated)
+    #[arg(long = "default", value_name = "CAPABILITY", value_delimiter = ',',
+        value_parser = capability())]
+    pub default_for: Vec<Capability>,
+
+    /// Set a default parameter, like image.quality=high (repeatable)
+    #[arg(long, value_name = "KEY=VALUE", value_parser = parse_set_pair)]
+    pub set: Vec<(String, String)>,
+}
+
 #[derive(Subcommand)]
 pub enum AiConfigCommands {
-    /// Add a new AI node
-    AddNode,
+    /// Add a node, asking for what the flags leave out
+    #[command(
+        alias = "add-node",
+        after_help = "\
+Examples:
+  # Answer questions, with help finding your Azure deployments
+  ailloy ai config add
 
-    /// Edit an existing node
-    EditNode {
+  # Everything in one command, no questions
+  ailloy ai config add anthropic --model claude-sonnet-5-5
+  ailloy ai config add azure-openai --endpoint https://my.openai.azure.com --deployment gpt-6.1 --alias fast --default chat
+
+  # Store an API key in the OS keychain from a script
+  echo \"$KEY\" | ailloy ai config add openai --model gpt-6.1 --auth keychain --key-stdin    (bash, zsh)
+  $env:KEY | ailloy ai config add openai --model gpt-6.1 --auth keychain --key-stdin       (PowerShell)"
+    )]
+    Add {
+        /// Provider to add a node for
+        #[arg(value_parser = one_of::<ProviderKind>(PROVIDERS.iter().copied()))]
+        provider: Option<ProviderKind>,
+
+        #[command(flatten)]
+        node: Box<NodeFlags>,
+
+        /// Replace the node if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Change a node, asking about every field when no flags are given
+    #[command(
+        alias = "edit-node",
+        after_help = "\
+Examples:
+  # Answer questions, Enter keeps a value
+  ailloy ai config edit fast
+
+  # Change just this
+  ailloy ai config edit fast --deployment gpt-6.1-sol --set image.quality=high
+
+Changing the model, deployment or agent renames the node. Defaults, fallbacks and a key in the
+OS keychain follow."
+    )]
+    Edit {
         /// Node ID or alias
         #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
         id: String,
+
+        #[command(flatten)]
+        node: Box<NodeFlags>,
+
+        /// Remove a default parameter, like image.quality (repeatable)
+        #[arg(long, value_name = "KEY")]
+        unset: Vec<String>,
+
+        /// Remove the alias
+        #[arg(long, conflicts_with = "alias")]
+        no_alias: bool,
     },
 
-    /// Delete a node
+    /// Remove a node
+    Remove {
+        /// Node ID or alias
+        #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
+        id: String,
+
+        /// Do not ask first
+        #[arg(long, short)]
+        yes: bool,
+    },
+
+    /// Remove a node without asking (the old name of `remove --yes`)
+    #[command(hide = true)]
     DeleteNode {
         /// Node ID or alias
         #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
         id: String,
     },
+
+    /// List the configured nodes
+    #[command(alias = "list-nodes")]
+    List,
+
+    /// Show a node, or the full configuration
+    #[command(alias = "show-node")]
+    Show {
+        /// Node ID or alias (leave out for everything)
+        #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
+        node: Option<String>,
+    },
+
+    /// Set the default node for a capability
+    Default {
+        #[arg(value_parser = capability())]
+        capability: Capability,
+        /// Node ID or alias
+        #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
+        id: String,
+    },
+
+    /// Find models you already have access to, and pick which to add
+    Discover(DiscoverArgs),
 
     /// Write a starter .ailloy.yaml in the current directory (folder-local config)
     InitLocal {
@@ -159,29 +342,15 @@ pub enum AiConfigCommands {
         id: String,
     },
 
-    /// Set default node for a capability
+    /// Set the default node for a capability (the old form of `default`)
+    #[command(hide = true)]
     SetDefault {
         /// Node ID or alias
         #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
         node_name: String,
-        /// Capability (chat, image)
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(
-            ["chat", "image", "video", "embedding"]))]
-        task: String,
+        #[arg(long, value_parser = capability())]
+        task: Capability,
     },
-
-    /// List all configured nodes
-    ListNodes,
-
-    /// Show details of a specific node
-    ShowNode {
-        /// Node ID or alias
-        #[arg(add = clap_complete::engine::ArgValueCandidates::new(complete_node_ids))]
-        id: String,
-    },
-
-    /// Show full configuration
-    Show,
 
     /// Set a config value (dot notation: defaults.chat, fallbacks.eval (comma-separated), nodes.openai/gpt-4o.model)
     Set {
@@ -638,17 +807,33 @@ pub enum NodeCommands {
 
 #[derive(clap::Args)]
 pub struct DiscoverArgs {
-    /// Discover local agents and Ollama models
-    #[arg(long)]
-    pub locally: bool,
-
-    /// Discover Azure OpenAI resources
+    /// Azure OpenAI and Microsoft Foundry deployments, through the Azure CLI
     #[arg(long)]
     pub azure: bool,
 
-    /// Discover all available sources
+    /// Local agents and Ollama models
+    #[arg(long, alias = "locally")]
+    pub local: bool,
+
+    /// API keys in the environment
     #[arg(long)]
+    pub env: bool,
+
+    /// Everywhere (the default when no source is named)
+    #[arg(long, hide = true)]
     pub all: bool,
+
+    /// Azure subscription to look in, by ID or name
+    #[arg(long, value_name = "SUBSCRIPTION")]
+    pub subscription: Option<String>,
+
+    /// Azure resource to look in, by name
+    #[arg(long, value_name = "NAME")]
+    pub resource: Option<String>,
+
+    /// Add everything new without asking
+    #[arg(long)]
+    pub add_all: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +849,7 @@ your configured nodes, register ailloy's built-in completer instead:
   zsh:   echo 'source <(COMPLETE=zsh ailloy)'  >> ~/.zshrc
   bash:  echo 'source <(COMPLETE=bash ailloy)' >> ~/.bashrc
   fish:  echo 'COMPLETE=fish ailloy | source'  >> ~/.config/fish/completions/ailloy.fish
+  PowerShell:  Add-Content $PROFILE '$env:COMPLETE = \"powershell\"; ailloy | Out-String | Invoke-Expression; Remove-Item Env:\\COMPLETE'
 
 Reload your shell afterwards. See INSTALL.md for details.")]
 pub struct CompletionArgs {
@@ -733,6 +919,139 @@ pub const KNOWN_SUBCOMMANDS: &[&str] = &[
     "nodes",
     "discover",
 ];
+
+#[cfg(test)]
+mod config_command_tests {
+    use super::*;
+
+    fn parse(args: &str) -> Result<AiConfigCommands, clap::Error> {
+        let args = ["ailloy", "ai", "config"]
+            .into_iter()
+            .chain(args.split_whitespace());
+        match Cli::try_parse_from(args)?.command {
+            Commands::Ai {
+                command: Some(AiCommands::Config { command: Some(c) }),
+            } => Ok(c),
+            _ => panic!("not a config command"),
+        }
+    }
+
+    #[test]
+    fn add_parses_the_one_command_example() {
+        let command = parse(
+            "add azure-openai --endpoint https://mklab.openai.azure.com \
+             --deployment gpt-6.1-terra --auth azure-cli --alias terra --default chat",
+        );
+        let Ok(AiConfigCommands::Add { provider, node, .. }) = command else {
+            panic!("not add")
+        };
+        assert_eq!(provider, Some(ProviderKind::AzureOpenAi));
+        assert_eq!(
+            node.endpoint.as_deref(),
+            Some("https://mklab.openai.azure.com")
+        );
+        assert_eq!(node.deployment.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(node.auth, Some(AuthChoice::AzureCli));
+        assert_eq!(node.alias.as_deref(), Some("terra"));
+        assert_eq!(node.default_for, [Capability::Chat]);
+    }
+
+    #[test]
+    fn every_provider_is_accepted() {
+        for name in PROVIDERS {
+            let Ok(AiConfigCommands::Add { provider, .. }) = parse(&format!("add {name}")) else {
+                panic!("{name}")
+            };
+            assert_eq!(provider.unwrap().to_string(), *name);
+        }
+    }
+
+    #[test]
+    fn repeated_and_comma_separated_values_add_up() {
+        let Ok(AiConfigCommands::Edit { node, unset, .. }) = parse(
+            "edit x --capability chat,image --capability eval --set image.quality=high \
+             --set chat.temperature=0 --unset video.size",
+        ) else {
+            panic!("not edit")
+        };
+        assert_eq!(
+            node.capabilities,
+            [Capability::Chat, Capability::Image, Capability::Eval]
+        );
+        assert_eq!(node.set.len(), 2);
+        assert_eq!(node.set[0], ("image.quality".into(), "high".into()));
+        assert_eq!(unset, ["video.size"]);
+    }
+
+    #[test]
+    fn set_pairs_split_at_the_first_equals_sign() {
+        assert_eq!(parse_set_pair("a=b=c"), Ok(("a".into(), "b=c".into())));
+        assert!(
+            parse_set_pair("nokey")
+                .unwrap_err()
+                .contains("image.quality=high")
+        );
+    }
+
+    #[test]
+    fn the_old_names_still_work() {
+        assert!(matches!(
+            parse("add-node"),
+            Ok(AiConfigCommands::Add { provider: None, .. })
+        ));
+        assert!(matches!(
+            parse("edit-node x"),
+            Ok(AiConfigCommands::Edit { .. })
+        ));
+        assert!(matches!(
+            parse("delete-node x"),
+            Ok(AiConfigCommands::DeleteNode { .. })
+        ));
+        assert!(matches!(parse("list-nodes"), Ok(AiConfigCommands::List)));
+        assert!(matches!(
+            parse("show-node x"),
+            Ok(AiConfigCommands::Show { node: Some(_) })
+        ));
+        assert!(matches!(
+            parse("set-default x --task eval"),
+            Ok(AiConfigCommands::SetDefault { .. })
+        ));
+        assert!(matches!(
+            parse("show"),
+            Ok(AiConfigCommands::Show { node: None })
+        ));
+    }
+
+    #[test]
+    fn remove_takes_yes() {
+        for args in ["remove x --yes", "remove x -y"] {
+            assert!(matches!(
+                parse(args),
+                Ok(AiConfigCommands::Remove { yes: true, .. })
+            ));
+        }
+        assert!(matches!(
+            parse("remove x"),
+            Ok(AiConfigCommands::Remove { yes: false, .. })
+        ));
+    }
+
+    #[test]
+    fn discover_accepts_the_old_flag_name() {
+        let Ok(AiConfigCommands::Discover(args)) = parse("discover --locally") else {
+            panic!("not discover")
+        };
+        assert!(args.local && !args.azure && !args.all);
+        assert!(Cli::try_parse_from(["ailloy", "discover", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn an_api_key_can_not_be_a_flag_value() {
+        assert!(parse("add openai --key sk-123").is_err());
+        assert!(parse("add openai --key-stdin sk-123").is_err());
+        assert!(parse("add openai --auth magic").is_err());
+    }
+}
 
 #[cfg(test)]
 mod completion_tests {

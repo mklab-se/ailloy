@@ -84,13 +84,7 @@ pub async fn discover_local() -> Result<Vec<DiscoveredNode>> {
     let mut results = Vec::new();
 
     for binary in &["claude", "codex", "copilot"] {
-        let check = tokio::process::Command::new("which")
-            .arg(binary)
-            .output()
-            .await;
-        if let Ok(output) = check
-            && output.status.success()
-        {
+        if crate::program::is_on_path(binary) {
             results.push(DiscoveredNode {
                 suggested_id: format!("local-agent/{}", binary),
                 node: AiNode {

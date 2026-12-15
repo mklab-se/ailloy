@@ -59,7 +59,7 @@ fn resolve_video_node(node_override: Option<&str>, config: &Config) -> Result<St
         let (id, _) = config.default_node_for("video").with_context(|| {
             "Video generation needs an Azure OpenAI or Microsoft Foundry node with a Sora \
              deployment. Run `ailloy ai config` to add one and set it as the video default \
-             (`ailloy ai config set-default <node> --task video`)."
+             (`ailloy ai config default video <node>`)."
         })?;
         Ok(id.to_string())
     }
